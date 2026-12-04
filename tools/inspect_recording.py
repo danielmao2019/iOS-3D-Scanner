@@ -1,4 +1,4 @@
-"""Checks an RGBD Scanner recording (.tar, format 1.4.0 to 1.4.8, 1.5.0.0 to 1.5.2 or 1.6.0) and prints its statistics, then each check as PASS or FAIL.
+"""Checks an RGBD Scanner recording (.tar, format 1.4.0 to 1.4.8, 1.5.0.0 to 1.5.2, 1.6.0 or 1.7.0) and prints its statistics, then each check as PASS or FAIL. A 1.7.0 rear recording's saved frames are not evenly spaced, so every rate it prints is measured from the timestamps and nothing assumes the configured frame rate's spacing.
 
 Usage: python tools/inspect_recording.py <recording.tar>
 """
@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 import cv2
 import numpy as np
 
-from rgbd_recording import HIGH_CONFIDENCE, INTRINSICS, ORIENTATION, POSE, SAME_INSTANT_S, Recording, scan_metadata_keys, valid, ycbcr_planes
+from rgbd_recording import HIGH_CONFIDENCE, INTRINSICS, ORIENTATION, POSE, REJECTION_REASONS, SAME_INSTANT_S, Recording, scan_metadata_keys, valid, ycbcr_planes
 
 TRACKING_STATES = {"normal", "not_available", "limited_initializing", "limited_excessive_motion", "limited_insufficient_features", "limited_relocalizing"}
 # How far a Float32 intrinsic recomputed here may differ from the app's: a few units in the last place, far below the 0.43 depth px that the wrong origin convention moves cx, cy.
@@ -43,6 +43,9 @@ SHIFT_TOL = 0.15
 PIXEL_CENTER = {"front": 0.5, "rear": 0.0}
 # Frame members are hashed this many bytes at a time.
 CHUNK = 8 << 20
+# A 1.7.0 rear recording's motion samples come at their recorded frequency when their median interval is within IMU_RATE_TOL of its reciprocal; an exposure exceeds its cap by more than EXPOSURE_CAP_TOL_S only when it is really longer.
+IMU_RATE_TOL = 0.1
+EXPOSURE_CAP_TOL_S = 1e-6
 
 
 def metres(depth: np.ndarray) -> np.ndarray:
@@ -291,6 +294,44 @@ def stored_ratios(rec: Recording) -> str:
     return ", ".join(f"{name} {r / rec.frame_files[name][0]:.2f}x" for name, r in members) + f"; all frames {raw / stored:.2f}x ({stored / 1e9:.2f} GB for {raw / 1e9:.2f} GB raw)"
 
 
+def saved_within_limits(rec: Recording) -> bool:
+    """Whether every saved frame of a 1.7.0 rear recording has normal tracking and a blur score at most its settings' blur limit."""
+    limit = rec.settings["blur_limit_px"]
+    return all(r["tracking_state"] == "normal" and r["blur_score_px"] != "" and float(r["blur_score_px"]) <= limit for r in rec.colors)
+
+
+def rejections_well_formed(rec: Recording) -> bool:
+    """Whether a 1.7.0 rear recording's rejected windows are in strictly increasing time order, each with a pose whose rotation is orthonormal of determinant +1, and each rejected for motion blur with a blur score that is null or above the blur limit."""
+    limit = rec.settings["blur_limit_px"]
+    times = [r["timestamp"] for r in rec.rejected]
+    for r in rec.rejected:
+        rotation = r["world_from_camera"][:3, :3]
+        if not (np.allclose(rotation @ rotation.T, np.eye(3), rtol=0, atol=ROTATION_TOL) and abs(np.linalg.det(rotation) - 1) < ROTATION_TOL):
+            return False
+        if r["reason"] == "motion_blur" and r["blur_score_px"] is not None and r["blur_score_px"] <= limit:
+            return False
+    return all(a < b for a, b in zip(times, times[1:]))
+
+
+def frame_counts_recorded(rec: Recording) -> bool:
+    """Whether a 1.7.0 rear recording's scan_metadata.json frame_counts are its saved frames and its rejected windows by reason."""
+    counts = Counter(r["reason"] for r in rec.rejected)
+    return rec.frame_counts["saved"] == len(rec.colors) == len(rec.depths) and rec.frame_counts["rejected"] == {reason: counts.get(reason, 0) for reason in REJECTION_REASONS}
+
+
+def imu_at_frequency(rec: Recording) -> bool:
+    """Whether a 1.7.0 rear recording's motion samples are in strictly increasing time order and their median interval is within IMU_RATE_TOL of 1 / frequency_hz."""
+    times = rec.imu["timestamp"]
+    if times.size < 2 or not np.all(np.diff(times) > 0):
+        return False
+    return abs(float(np.median(np.diff(times))) * rec.imu["frequency_hz"] - 1) <= IMU_RATE_TOL
+
+
+def over_cap(rec: Recording) -> List[Dict[str, str]]:
+    """The saved frames of a 1.7.0 rear recording whose exposure is longer than the cap recorded with them, by more than EXPOSURE_CAP_TOL_S."""
+    return [r for r in rec.colors if float(r["exposure_duration_s"]) > float(r["exposure_cap_s"]) + EXPOSURE_CAP_TOL_S]
+
+
 def depth_range(depth: np.ndarray) -> str:
     """The range of the depth readings, in metres."""
     assert depth.ndim == 1 and depth.size > 0, depth.shape
@@ -356,6 +397,14 @@ def inspect(tar_path: Path) -> Dict[str, bool]:
             latency = np.array([float(r["received_ts"]) - float(r["timestamp"]) for r in rec.colors])
             line += f"; lens_position {lens.min():.3f}..{lens.max():.3f}; delivery latency received_ts - timestamp median {np.median(latency) * 1e3:.1f} ms, max {latency.max() * 1e3:.1f} ms"
         print(line)
+    if rec.rejected is not None:
+        gaps = np.diff(color_ts)
+        exposure_over_cap = over_cap(rec)
+        print(f"saved frames {len(rec.colors)}, rejected windows {len(rec.rejected)} (" + ", ".join(f"{reason} {rec.frame_counts['rejected'][reason]}" for reason in REJECTION_REASONS) + f"); time between saved frames {gaps.min() * 1e3:.1f}..{gaps.max() * 1e3:.1f} ms, median {np.median(gaps) * 1e3:.1f} ms")
+        blur = np.array([float(r["blur_score_px"]) for r in rec.colors])
+        print(f"blur score of saved frames {blur.min():.2f}..{blur.max():.2f} px, median {np.median(blur):.2f} px, limit {rec.settings['blur_limit_px']} px; torch {rec.torch_mode}, on for {sum(r['torch_on'] == '1' for r in rec.colors)} frames; exposure caps used " + ", ".join(f"1/{1 / float(c):.0f} s" for c in sorted({r['exposure_cap_s'] for r in rec.colors}, key=float)) + f"; {len(exposure_over_cap)} frames exposed longer than their cap")
+        print(f"motion samples {rec.imu['timestamp'].size} at {(rec.imu['timestamp'].size - 1) / (rec.imu['timestamp'][-1] - rec.imu['timestamp'][0]):.1f} Hz (recorded {rec.imu['frequency_hz']:.0f} Hz)" if rec.imu["timestamp"].size > 1 else f"motion samples {rec.imu['timestamp'].size}")
+        print("voxels at Stop: " + ("unknown, the recording was finished at a later launch" if rec.voxel_counts is None else f"good {rec.voxel_counts['good']}, failed {rec.voxel_counts['failed']}"))
     print("depth valid % per frame: min {:.1f} p5 {:.1f} p25 {:.1f} median {:.1f} p75 {:.1f} p95 {:.1f} max {:.1f}".format(coverage.min(), *np.percentile(coverage, [5, 25, 50, 75, 95]), coverage.max()))
     print("depth range: " + depth_range(metres(rec.depth[is_valid])))
     if rear:
@@ -430,9 +479,16 @@ def inspect(tar_path: Path) -> Dict[str, bool]:
     if rear and 4 <= rec.format_patch <= 6:
         checks["metadata has avfoundation_calibration with both lens distortion lookup tables, of one length, and its reference dimensions"] = "avfoundation_calibration" in meta and calibration_complete(meta["avfoundation_calibration"])
     if format_1_4_8:
-        checks["scan_metadata.json has exactly the format's keys, a name and a positive duration"] = set(rec.scan_metadata) == scan_metadata_keys(rec.format_version) and bool(rec.scan_metadata["name"]) and rec.scan_metadata["duration_s"] > 0
+        checks["scan_metadata.json has exactly the format's keys, a name and a positive duration"] = set(rec.scan_metadata) == scan_metadata_keys(rec.format_version, rec.camera) and bool(rec.scan_metadata["name"]) and rec.scan_metadata["duration_s"] > 0
     else:
         checks["metadata has a name and a duration"] = all(k in meta for k in ("name", "named_by_user", "duration_s")) and bool(meta["name"]) and meta["duration_s"] > 0
+    if rec.rejected is not None:
+        checks |= {
+            "every saved frame has normal tracking and a blur score within the recorded blur limit": saved_within_limits(rec),
+            "the rejected windows are in time order, each with a valid pose, and none rejected for motion blur has a blur score within the limit": rejections_well_formed(rec),
+            "scan_metadata.json's frame_counts are the saved frames and the rejected windows by reason": frame_counts_recorded(rec),
+            "imu.json's samples are in time order at their recorded frequency": imu_at_frequency(rec),
+        }
     for name, ok in checks.items():
         print(f"[{'PASS' if ok else 'FAIL'}] {name}")
     return checks

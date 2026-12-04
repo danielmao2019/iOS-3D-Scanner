@@ -61,6 +61,66 @@ struct Pose {
     let worldFromCamera: simd_float4x4
 }
 
+// What the rear's frame selection measured of a saved frame, and the camera settings it was captured under.
+struct RearFrameStats {
+    // The frame's EXIF ISO; nil when ARKit gives none.
+    let iso: Double?
+    // t * fx * (omega + v / Z), in color pixels.
+    let blurScorePx: Double
+    // omega: the magnitude of the gyro rotation rate sample nearest the frame, rad/s.
+    let rotationRateRadS: Double
+    // v: the camera's distance from the previous ARKit frame's position over the time between them, m/s.
+    let speedMS: Double
+    // Z: the median of the frame's depth pixels with a reading, m.
+    let medianDepthM: Double
+    // The exposure cap in force, s.
+    let exposureCapS: Double
+    let torchOn: Bool
+}
+
+// Why a rear 1/15 s window saved no frame, the first that applies.
+enum RejectionReason: String, Codable {
+    case trackingLimited = "tracking_limited"
+    case noSceneDepth = "no_scene_depth"
+    case motionBlur = "motion_blur"
+    case writerBusy = "writer_busy"
+
+    // What the screen says while windows are rejected for this reason.
+    var prompt: String {
+        switch self {
+        case .motionBlur: return "Slow down"
+        case .trackingLimited: return "Tracking lost"
+        case .noSceneDepth: return "No depth"
+        case .writerBusy: return "Phone busy"
+        }
+    }
+}
+
+// A rejected rear window, as logged: its best frame's timestamp, blur score (nil when it cannot be computed) and pose.
+struct Rejection {
+    let timestamp: Double
+    let reason: RejectionReason
+    let blurScorePx: Double?
+    let pose: Pose
+}
+
+// A CoreMotion device-motion sample, in the phone's device frame: rotation rate in rad/s, user acceleration and gravity in g, on the frames' clock.
+struct MotionSample {
+    let timestamp: Double
+    let rotationRate: SIMD3<Double>
+    let userAcceleration: SIMD3<Double>
+    let gravity: SIMD3<Double>
+}
+
+// The region map's voxels at Stop: good ones were observed by enough saved frames, failed ones observed by fewer.
+struct VoxelCounts: Codable {
+    let good: Int
+    let failed: Int
+
+    // The percent of observed voxels that are good; nil when none was observed.
+    var goodPercent: Double? { good + failed == 0 ? nil : Double(good) * 100 / Double(good + failed) }
+}
+
 // A color frame as a source delivers it, with what the recording writes about it.
 struct ColorSample {
     let time: CMTime
@@ -72,6 +132,8 @@ struct ColorSample {
     let exposureDuration: Double
     // ARKit's pose of the rear camera; nil for the front, which has none.
     let pose: Pose?
+    // The rear's frame selection; nil for the front.
+    let rear: RearFrameStats?
 }
 
 // What AVDepthData says of a front depth map.
@@ -118,6 +180,10 @@ protocol CaptureSink: AnyObject {
     func droppedColor(at time: CMTime, reason: String)
     func captured(depth: DepthSample)
     func droppedDepth(at time: CMTime, reason: String)
+    // The rear's: a window's chosen frame with its depth, returning whether the recording took it (false when the writer is busy, which writes nothing of it).
+    func saved(color: ColorSample, depth: DepthSample) -> Bool
+    // The rear's: a window that saved no frame.
+    func rejected(_ rejection: Rejection)
     // Called on any queue, when capture is cut off: the camera was interrupted or failed.
     func interrupted(_ reason: String)
 }

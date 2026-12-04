@@ -24,14 +24,18 @@ struct Orientation {
     var gravityTime: Double?
 }
 
-// Follows how the phone is held, from the capture device's rotation coordinator and the motion sensors.
+// Follows how the phone is held, from the capture device's rotation coordinator and the motion sensors, and keeps the last second of 100 Hz device-motion samples for the rear's blur score.
 final class OrientationTracker {
     private let lock = NSLock()
     private var current = Orientation()
+    // Under lock: the latest samples, oldest first, and who gets every sample as it arrives.
+    private var recent: [MotionSample] = []
+    private var onSample: ((MotionSample) -> Void)?
     private var coordinator: AVCaptureDevice.RotationCoordinator?
     private var observation: NSKeyValueObservation?
     private let motion = CMMotionManager()
     private let motionQueue = OperationQueue()
+    private static let keptSamples = 100
 
     func track(device: AVCaptureDevice) {
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
@@ -43,24 +47,37 @@ final class OrientationTracker {
         guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
         motion.deviceMotionUpdateInterval = 1.0 / 100
         motion.startDeviceMotionUpdates(to: motionQueue) { [weak self] data, _ in
-            guard let data else { return }
-            self?.update {
-                $0.gravity = SIMD3(data.gravity.x, data.gravity.y, data.gravity.z)
-                $0.gravityTime = data.timestamp
+            guard let self, let data else { return }
+            let sample = MotionSample(timestamp: data.timestamp, rotationRate: SIMD3(data.rotationRate.x, data.rotationRate.y, data.rotationRate.z),
+                                      userAcceleration: SIMD3(data.userAcceleration.x, data.userAcceleration.y, data.userAcceleration.z),
+                                      gravity: SIMD3(data.gravity.x, data.gravity.y, data.gravity.z))
+            let deliver: ((MotionSample) -> Void)? = self.lock.withLock {
+                self.current.gravity = sample.gravity
+                self.current.gravityTime = sample.timestamp
+                self.recent.append(sample)
+                if self.recent.count > Self.keptSamples { self.recent.removeFirst(self.recent.count - Self.keptSamples) }
+                return self.onSample
             }
+            deliver?(sample)
         }
     }
 
     func snapshot() -> Orientation {
-        lock.lock()
-        defer { lock.unlock() }
-        return current
+        lock.withLock { current }
+    }
+
+    // The kept sample nearest the time; nil before the first.
+    func nearest(to time: TimeInterval) -> MotionSample? {
+        lock.withLock { recent.min { abs($0.timestamp - time) < abs($1.timestamp - time) } }
+    }
+
+    // Hands every sample from now on to deliver, on the motion queue; nil stops.
+    func deliverSamples(to deliver: ((MotionSample) -> Void)?) {
+        lock.withLock { onSample = deliver }
     }
 
     private func update(_ change: (inout Orientation) -> Void) {
-        lock.lock()
-        change(&current)
-        lock.unlock()
+        lock.withLock { change(&current) }
     }
 }
 
@@ -84,7 +101,12 @@ final class Recorder: CaptureSink {
     private var stats = CaptureStats()
     private var depthDelivered = 0
 
+    // Owned by dataQueue: the rear recording's rejection run, the reason of its last rejected window while no frame has been saved since.
+    private var rejecting: RejectionReason?
+
     var onStats: ((CaptureStats) -> Void)?
+    // Called on the main queue when a run of rejected windows begins or changes reason (the reason) and when a frame is saved after one (nil).
+    var onRejecting: ((RejectionReason?) -> Void)?
     // Called on the main queue with the reason when capture is cut off: the camera was interrupted or failed.
     var onInterruption: ((String) -> Void)?
 
@@ -92,7 +114,7 @@ final class Recorder: CaptureSink {
         for camera in cameras {
             switch camera {
             case .front: sources[camera] = AVFoundationSource(sink: self, queue: dataQueue)
-            case .rear: sources[camera] = ARKitSource(sink: self, queue: dataQueue)
+            case .rear: sources[camera] = ARKitSource(sink: self, queue: dataQueue) { [orientation] in orientation.nearest(to: $0) }
             }
         }
     }
@@ -138,13 +160,20 @@ final class Recorder: CaptureSink {
         }
     }
 
-    // Starts writing frames to a new recording, by user and going to target, which hands each segment it closes to onSegment.
-    func startRecording(user: String, target: RecordingTarget, onSegment: @escaping (Segment) -> Void, completion: @escaping (Result<Void, Error>) -> Void) {
+    // Starts writing frames to a new recording, by user and going to target, which hands each segment it closes to onSegment; a rear recording selects its frames, steps its exposure and maps its regions under settings, with the torch in torchMode.
+    func startRecording(user: String, target: RecordingTarget, settings: ScanSettings, torchMode: TorchMode, onSegment: @escaping (Segment) -> Void, completion: @escaping (Result<Void, Error>) -> Void) {
         dataQueue.async {
             do {
                 guard let format = self.format else { throw RecorderError("camera not ready") }
                 guard self.active == nil else { throw RecorderError("already recording") }
-                self.active = try Recording(camera: self.camera, format: format, user: user, target: target, onSegment: onSegment)
+                let rear = self.camera == .rear
+                let recording = try Recording(camera: self.camera, format: format, user: user, target: target, settings: rear ? settings : nil, torchMode: rear ? torchMode : nil, onSegment: onSegment)
+                self.active = recording
+                self.rejecting = nil
+                if rear {
+                    (self.running as? ARKitSource)?.beginRecording(settings: settings, torchMode: torchMode)
+                    self.orientation.deliverSamples { recording.appendMotion($0) }
+                }
                 (self.stats.colorFrames, self.stats.depthFrames, self.stats.droppedColor, self.stats.droppedDepth) = (0, 0, 0, 0)
                 self.publishStats()
                 DispatchQueue.main.async { completion(.success(())) }
@@ -154,13 +183,39 @@ final class Recorder: CaptureSink {
         }
     }
 
-    // Stops the active recording and hands it over to be named and finished.
-    func stopRecording(completion: @escaping (Recording) -> Void) {
+    // Stops the active recording and hands it over to be named and finished, with the rear's region map counts.
+    func stopRecording(completion: @escaping (Recording, VoxelCounts?) -> Void) {
         dataQueue.async {
             guard let recording = self.active else { return }
+            // The rear's last window is decided while the recording still takes frames.
+            let counts = self.camera == .rear ? (self.running as? ARKitSource)?.endRecording() : nil
+            self.orientation.deliverSamples(to: nil)
             self.active = nil
             self.publishStats()
-            DispatchQueue.main.async { completion(recording) }
+            DispatchQueue.main.async { completion(recording, counts) }
+        }
+    }
+
+    func saved(color: ColorSample, depth: DepthSample) -> Bool {
+        guard let active else { return false }
+        guard active.appendColor(color, orientation: orientation.snapshot()) else { return false }
+        stats.colorFrames += 1
+        if stats.colorFrames % 5 == 0 { publishStats() }
+        captured(depth: depth)
+        if rejecting != nil {
+            rejecting = nil
+            DispatchQueue.main.async { self.onRejecting?(nil) }
+        }
+        return true
+    }
+
+    func rejected(_ rejection: Rejection) {
+        guard let active else { return }
+        active.recordRejection(rejection)
+        stats.droppedColor += 1
+        if rejecting != rejection.reason {
+            rejecting = rejection.reason
+            DispatchQueue.main.async { self.onRejecting?(rejection.reason) }
         }
     }
 

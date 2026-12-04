@@ -120,7 +120,8 @@ final class AVFoundationSource: NSObject, CaptureSource, AVCaptureVideoDataOutpu
             image: image,
             intrinsics: matrix.map { m in m.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) } },
             exposureDuration: exposureDuration,
-            pose: nil))
+            pose: nil,
+            rear: nil))
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {

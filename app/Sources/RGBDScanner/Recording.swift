@@ -11,22 +11,25 @@ import simd
 // The two streams are recorded independently, each frame with its own capture timestamp (seconds, host clock); a color frame and a depth frame were captured together when their timestamps are equal. Frame n of a .bin file is entry n of every frames list that describes it.
 // All pixels, the intrinsics and the poses' camera frame are in the sensor's native orientation, unrotated and unmirrored; each color frame records how the phone was held.
 //
-// The recording's files (format_version "1.6.0", the version of the app that wrote it), as the receiver stores them under <id>/:
-//   scan_metadata.json             the scan as a whole: format_version, scan_id, name, start time, duration, phone model, id and iOS version, camera, frame rate, whether it was recovered after the app stopped, and its author, the app's user who recorded it
+// The recording's files (format_version "1.7.0", the version of the app that wrote it), as the receiver stores them under <id>/:
+//   scan_metadata.json             the scan as a whole: format_version, scan_id, name, start time, duration, phone model, id and iOS version, camera, frame rate, whether it was recovered after the app stopped, and its author, the app's user who recorded it; for the rear also the scan settings it used, its torch mode, its saved and rejected frame counts, the rejections by reason, and its good and failed voxel counts at Stop (null when recovered)
 //   color_frames.bin               every delivered color frame, encoded as FrameCodec.color ("row_delta_deflate"), concatenated with no header: frame n is the compressed_size bytes after frames 0 to n-1; decoded, each is exactly the frame the camera delivered, "420f", 8-bit full-range YCbCr 4:2:0, stored as its luma plane, h rows of w bytes (a Y byte per pixel), then its CbCr plane, h/2 rows of w bytes (a Cb, Cr byte pair per 2x2 pixels), rows tightly packed; its RGB is through ycbcr_matrix
-//   color_frames_metadata.json     color_frames.bin's size, encoding, format and frame count; each delivered frame's timestamp, upright rotation (the clockwise rotation that turns it upright), CoreMotion gravity in the phone's device frame with its sample's timestamp, exposure time, compressed size and the SHA-256 of its decoded bytes; the dropped frames, each with its timestamp and why it was dropped (e.g. late, out_of_buffers, writer_busy)
+//   color_frames_metadata.json     color_frames.bin's size, encoding, format and frame count; each delivered frame's timestamp, upright rotation (the clockwise rotation that turns it upright), CoreMotion gravity in the phone's device frame with its sample's timestamp, exposure time, compressed size and the SHA-256 of its decoded bytes; the dropped frames, each with its timestamp and why it was dropped (e.g. late, out_of_buffers, writer_busy); for the rear each saved frame also has its ISO, blur score, rotation rate, speed, median depth, active exposure cap and torch state, and the rejected windows are listed under rejected, each with its best frame's timestamp, reason and blur score
 //   depth_frames.bin               depth maps, each encoded as FrameCodec.map ("deflate"), concatenated with no header; decoded, each is exactly the map as delivered, rows tightly packed, little-endian, pixel_format "fdep" (Float32 metres) or "hdep" (Float16 metres); NaN or 0 marks a pixel without a reading
 //   depth_frames_metadata.json     depth_frames.bin's size, encoding, format and frame count, and the rear's depth_frames_confidence.bin's; each delivered map's timestamp, compressed size and the SHA-256 of its decoded bytes, for the rear also its confidence map's, and, for the front, AVDepthData's filtered, accuracy and quality; the dropped maps (e.g. no_scene_depth)
 //   depth_frames_confidence.bin    rear only: one map per depth map, in depth_frames.bin's order, encoded as depth_frames.bin is; decoded, depth_frames.bin's layout with a UInt8 per pixel, ARConfidenceLevel 0 low, 1 medium, 2 high
 //   color_intrinsics.json          each color frame's fx, fy, cx, cy in color pixels (null when it came without them) and where they measure the principal point from; for the front, Apple's lens distortions, each with the runs of color frames it applies to, a color frame taking that of the depth map with its timestamp, else of the latest earlier one, else of the first, among the maps whose calibration has the lookup tables; a frame whose distortion is unknown is in no run
 //   depth_intrinsics.json          the same for the depth maps, in depth pixels, each front map's distortion its own calibration's, unknown when that has no lookup tables
-//   extrinsics.json                the transforms from the depth camera to the color camera, each with the runs of depth maps it applies to, identity for the rear, and, for the rear, each color frame's ARKit tracking state and pose
+//   extrinsics.json                the transforms from the depth camera to the color camera, each with the runs of depth maps it applies to, identity for the rear, and, for the rear, each color frame's ARKit tracking state and pose, and each rejected window's best frame's pose, in color_frames_metadata.json's rejected order
+//   imu.json                       rear only: every CoreMotion device-motion sample while recording, at 100 Hz: its timestamp, rotation rate in rad/s, user acceleration and gravity in g, all in the phone's device frame
 //
 // A frame's line, with its compressed size and SHA-256, is written after its encoded bytes, and a segment is closed only after its frames' lines, so the segments hold at least the frames that have a line and a closed segment none without one; a color frame whose copy would push the raw bytes waiting to be encoded, written and hashed above maxQueuedBytes is dropped as writer_busy.
 // The work directory holds everything finishing needs, so a directory left by a closed app or a failed finish is finished at the next launch, the segments it left open closed, the last cut to the frames that have a line:
 //   start.json                                                    what is known when recording starts: camera, start time, phone, stream format, the user and the config saying where it goes
 //   color_frames.jsonl, depth_frames.jsonl                        one line per delivered frame, in the frames files' order: its entries in the JSON files
 //   color_dropped.jsonl, depth_dropped.jsonl                      one line per dropped frame, in arrival order
+//   rejected.jsonl                                                rear only: one line per rejected window, in arrival order: its best frame's timestamp, reason, blur score and pose
+//   imu.jsonl                                                     rear only: one line per device-motion sample, in arrival order
 //   segments.jsonl                                                one line per closed segment, in each frames file's order: its frames file, name, size and SHA-256
 //   the JSON files                                                written when finishing begins, from start.json and the lines
 //   recording.json                                                the recording's RecordingInfo with every JSON file's and segment's size and SHA-256, written once the JSON files are; a finish that finds it only removes start.json and the lines and renames the directory
@@ -51,6 +54,8 @@ final class Recording {
     private static let depthLinesName = "depth_frames.jsonl"
     private static let depthDroppedName = "depth_dropped.jsonl"
     private static let segmentLinesName = "segments.jsonl"
+    private static let rejectedLinesName = "rejected.jsonl"
+    private static let motionLinesName = "imu.jsonl"
 
     // Where the frames files' segments of the recording uploading under uploadId are kept until the receiver acknowledges them.
     static func segmentsDirectory(_ uploadId: String) -> URL { segmentsRoot.appendingPathComponent(uploadId, isDirectory: true) }
@@ -98,6 +103,9 @@ final class Recording {
     private let colorDropped: FileHandle
     private let depthLines: FileHandle
     private let depthDropped: FileHandle
+    // The rear's rejected windows and device-motion samples.
+    private let rejectedLines: FileHandle?
+    private let motionLines: FileHandle?
     // Each write's autoreleased memory is released as soon as it is written.
     private let fileQueue = DispatchQueue(label: "recording.files", autoreleaseFrequency: .workItem)
     // Encodes several frames at once: a front recording delivers about 0.29 GB of frames a second, more than one core encodes.
@@ -117,7 +125,9 @@ final class Recording {
     private let segmentLines: FileHandle
     private var segmentLinesError: Error?
 
-    init(camera: DepthCamera, format: StreamFormat, user: String, target: RecordingTarget, onSegment: @escaping (Segment) -> Void) throws {
+    // settings and torchMode are the rear's, nil for the front.
+    init(camera: DepthCamera, format: StreamFormat, user: String, target: RecordingTarget, settings: ScanSettings?, torchMode: TorchMode?, onSegment: @escaping (Segment) -> Void) throws {
+        precondition((settings != nil) == (camera == .rear) && (torchMode != nil) == (camera == .rear), "a \(camera.rawValue) recording \(settings == nil ? "without" : "with") scan settings")
         precondition((format.confidencePixelFormat != nil) == (camera == .rear), "a \(camera.rawValue) recording of a stream \(format.confidencePixelFormat == nil ? "without" : "with") confidence")
         if let confidencePixelFormat = format.confidencePixelFormat {
             // depth_frames_confidence.bin holds one byte per depth pixel.
@@ -136,7 +146,8 @@ final class Recording {
         uname(&systemInfo)
         let start = Start(camera: camera, startTimeUtc: Date(),
                           phoneModel: withUnsafeBytes(of: &systemInfo.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) },
-                          phoneId: UIDevice.current.identifierForVendor?.uuidString, iosVersion: UIDevice.current.systemVersion, format: format, user: user, target: target)
+                          phoneId: UIDevice.current.identifierForVendor?.uuidString, iosVersion: UIDevice.current.systemVersion, format: format, user: user, target: target,
+                          settings: settings, torchMode: torchMode)
         try Self.lineEncoder.encode(start).write(to: directory.appendingPathComponent(Self.startName))
 
         colorFile = FramesFile(segmentsDirectory, Self.colorFramesName)
@@ -146,6 +157,8 @@ final class Recording {
         depthLines = try Self.create(directory.appendingPathComponent(Self.depthLinesName))
         depthDropped = try Self.create(directory.appendingPathComponent(Self.depthDroppedName))
         confidenceFile = camera == .rear ? FramesFile(segmentsDirectory, Self.confidenceName) : nil
+        rejectedLines = try camera == .rear ? Self.create(directory.appendingPathComponent(Self.rejectedLinesName)) : nil
+        motionLines = try camera == .rear ? Self.create(directory.appendingPathComponent(Self.motionLinesName)) : nil
         segmentLines = try Self.create(directory.appendingPathComponent(Self.segmentLinesName))
     }
 
@@ -217,12 +230,12 @@ final class Recording {
 
     // The frame calls below run on the capture data queue.
 
-    // Returns whether the frame is queued; a frame whose copy would push the raw bytes waiting to be encoded, written and hashed above maxQueuedBytes is recorded as dropped. Only the rear's frames come with a pose.
+    // Returns whether the frame is queued; a frame whose copy would push the raw bytes waiting to be encoded, written and hashed above maxQueuedBytes is not, a front one recorded as dropped and a rear one left to its caller to log as its window's rejection. Only the rear's frames come with a pose and frame stats.
     func appendColor(_ color: ColorSample, orientation: Orientation) -> Bool {
-        precondition((color.pose != nil) == (camera == .rear), "a \(camera.rawValue) color frame \(color.pose == nil ? "without" : "with") a pose")
+        precondition((color.pose != nil) == (camera == .rear) && (color.rear != nil) == (camera == .rear), "a \(camera.rawValue) color frame \(color.pose == nil ? "without" : "with") a pose")
         // Only this queue adds to queuedBytes, so the bound still holds once the frame is queued.
         guard bufferLock.withLock({ queuedBytes }) + format.colorBytesPerFrame <= Self.maxQueuedBytes else {
-            recordDroppedColor(at: color.time, reason: "writer_busy")
+            if camera == .front { recordDroppedColor(at: color.time, reason: "writer_busy") }
             return false
         }
         // The line keeps values only, so the camera's buffer goes back as soon as it is copied.
@@ -231,10 +244,11 @@ final class Recording {
         let exposureDuration = color.exposureDuration
         let intrinsics = color.intrinsics.map(Intrinsics.init)
         let pose = color.pose.map(CameraPose.init)
+        let rear = color.rear.map(ColorFramesMetadata.RearStats.init)
         store([copyColor(color.image)], to: colorLines) { encoded in
             ColorLine(frame: ColorFramesMetadata.Frame(timestamp: timestamp, uprightRotationDeg: orientation.uprightRotationDegrees, gravity: gravity,
                                                        gravityTimestamp: Nullable(orientation.gravityTime), exposureDurationS: exposureDuration,
-                                                       compressedSize: encoded[0].bytes.count, rawSha256: encoded[0].rawSHA256),
+                                                       rear: rear, compressedSize: encoded[0].bytes.count, rawSha256: encoded[0].rawSHA256),
                       intrinsics: intrinsics, pose: pose)
         }
         return true
@@ -242,6 +256,19 @@ final class Recording {
 
     func recordDroppedColor(at time: CMTime, reason: String) {
         append(DroppedFrame(timestamp: CMTimeGetSeconds(time), reason: reason), to: colorDropped)
+    }
+
+    // A rear window none of whose frames is saved, logged by its best frame.
+    func recordRejection(_ rejection: Rejection) {
+        guard let rejectedLines else { preconditionFailure("a rejection in a \(camera.rawValue) recording") }
+        append(RejectedLine(timestamp: rejection.timestamp, reason: rejection.reason, blurScorePx: Nullable(rejection.blurScorePx), pose: CameraPose(rejection.pose)), to: rejectedLines)
+    }
+
+    // A rear device-motion sample; called on any queue, written in the order the calls are made.
+    func appendMotion(_ sample: MotionSample) {
+        guard let motionLines else { preconditionFailure("a motion sample in a \(camera.rawValue) recording") }
+        let triple = { (v: SIMD3<Double>) in [v.x, v.y, v.z] }
+        append(MotionLine(timestamp: sample.timestamp, rotationRateRadS: triple(sample.rotationRate), userAccelerationG: triple(sample.userAcceleration), gravityG: triple(sample.gravity)), to: motionLines)
     }
 
     // Only the front's maps come with AVDepthData's flags, and a calibration when Apple gives one.
@@ -401,8 +428,8 @@ final class Recording {
         }
     }
 
-    // Once every frame is encoded, written and hashed, closes and hands over the open segments, frees the color buffers, closes the files and finishes the recording; userName is nil when the user left it unnamed.
-    func finish(userName: String?, completion: @escaping (Result<RecordingInfo?, Error>) -> Void) {
+    // Once every frame is encoded, written and hashed, closes and hands over the open segments, frees the color buffers, closes the files and finishes the recording; userName is nil when the user left it unnamed, voxelCounts the rear's coverage at Stop.
+    func finish(userName: String?, voxelCounts: VoxelCounts?, completion: @escaping (Result<RecordingInfo?, Error>) -> Void) {
         // The lines' writes, queued while recording, are ahead of this on fileQueue, so they are in too.
         framesInFlight.notify(queue: fileQueue) { [self] in
             completion(Result {
@@ -410,7 +437,7 @@ final class Recording {
                     freeColorBuffers.forEach { free($0) }
                     freeColorBuffers.removeAll()
                 }
-                for handle in [colorLines, colorDropped, depthLines, depthDropped] { try handle.close() }
+                for handle in [colorLines, colorDropped, depthLines, depthDropped, rejectedLines, motionLines].compactMap({ $0 }) { try handle.close() }
                 if let fileError { throw fileError }
                 let closed = try [colorFile, depthFile, confidenceFile].compactMap { $0 }.filter { $0.written > 0 }.map { (file: $0, segment: try $0.closeSegment()) }
                 try hashQueue.sync {
@@ -418,7 +445,7 @@ final class Recording {
                     try segmentLines.close()
                     if let segmentLinesError { throw segmentLinesError }
                 }
-                return try Self.finish(directory, userName: userName, recovered: false)
+                return try Self.finish(directory, userName: userName, voxelCounts: voxelCounts, recovered: false)
             })
         }
     }
@@ -431,7 +458,7 @@ final class Recording {
 
     // Finishes, under its date and time, a work directory a closed app or a failed finish left; the segments it left open are hashed by reading them.
     static func recover(_ directory: URL) throws -> RecordingInfo? {
-        try finish(directory, userName: nil, recovered: true)
+        try finish(directory, userName: nil, voxelCounts: nil, recovered: true)
     }
 
     // The recordings apps 1.4.1 to 1.4.5 finished: their recording.json lists no members.
@@ -474,18 +501,18 @@ final class Recording {
     }
 
     // Finishes a work directory where it lies, copying none of its frames: closes the segments a closed app left open, writes the JSON files and recording.json with every JSON file's and segment's size and SHA-256, removes start.json, the lines and segments.jsonl and renames the directory to Documents/<id>/, resuming a finish that was cut short; recovered is whether the app was closed while recording. Returns nil, removing the directory and its segments, when a stream has no frames; a failed finish leaves the directory to be finished at the next launch, and its error names the directory.
-    private static func finish(_ directory: URL, userName: String?, recovered: Bool) throws -> RecordingInfo? {
+    private static func finish(_ directory: URL, userName: String?, voxelCounts: VoxelCounts?, recovered: Bool) throws -> RecordingInfo? {
         do {
-            return try finishWorkDirectory(directory, userName: userName, recovered: recovered)
+            return try finishWorkDirectory(directory, userName: userName, voxelCounts: voxelCounts, recovered: recovered)
         } catch {
             throw RecorderError("work/\(directory.lastPathComponent): \(error.localizedDescription)")
         }
     }
 
-    private static func finishWorkDirectory(_ directory: URL, userName: String?, recovered: Bool) throws -> RecordingInfo? {
+    private static func finishWorkDirectory(_ directory: URL, userName: String?, voxelCounts: VoxelCounts?, recovered: Bool) throws -> RecordingInfo? {
         let infoFile = directory.appendingPathComponent(RecordingInfo.fileName)
         if !FileManager.default.fileExists(atPath: infoFile.path) {
-            guard let info = try writeFiles(directory, userName: userName, recovered: recovered) else {
+            guard let info = try writeFiles(directory, userName: userName, voxelCounts: voxelCounts, recovered: recovered) else {
                 try FileManager.default.removeItem(at: directory)
                 let segments = segmentsDirectory(directory.lastPathComponent)
                 if FileManager.default.fileExists(atPath: segments.path) { try FileManager.default.removeItem(at: segments) }
@@ -494,7 +521,7 @@ final class Recording {
             try info.write(to: infoFile)
         }
         let info = try RecordingInfo.load(infoFile)
-        for name in [startName, colorLinesName, colorDroppedName, depthLinesName, depthDroppedName, segmentLinesName] {
+        for name in [startName, colorLinesName, colorDroppedName, depthLinesName, depthDroppedName, segmentLinesName, rejectedLinesName, motionLinesName] {
             let url = directory.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
         }
@@ -503,7 +530,7 @@ final class Recording {
     }
 
     // Writes the recording's JSON files from start.json, the lines and segments.jsonl, closing the segments a closed app left open, and returns the recording's RecordingInfo with every JSON file's and segment's size and SHA-256; nil when a stream has no frames.
-    private static func writeFiles(_ directory: URL, userName: String?, recovered: Bool) throws -> RecordingInfo? {
+    private static func writeFiles(_ directory: URL, userName: String?, voxelCounts: VoxelCounts?, recovered: Bool) throws -> RecordingInfo? {
         let file = { (name: String) in directory.appendingPathComponent(name) }
         let start = try decoder.decode(Start.self, from: Data(contentsOf: file(startName)))
         let format = start.format
@@ -511,6 +538,10 @@ final class Recording {
         let colorDropped: [DroppedFrame] = try lines(file(colorDroppedName))
         let depth: [DepthLine] = try lines(file(depthLinesName))
         let depthDropped: [DroppedFrame] = try lines(file(depthDroppedName))
+        let front = start.camera == .front
+        // The rear's; a front work directory has neither file, nor does a rear one an app before 1.7.0 left.
+        let rejected: [RejectedLine] = try front ? [] : linesIfPresent(file(rejectedLinesName))
+        let motion: [MotionLine] = try front ? [] : linesIfPresent(file(motionLinesName))
         guard !color.isEmpty, !depth.isEmpty else { return nil }
         // colorDistortions walks both streams in time order.
         for (name, times) in [(colorLinesName, color.map(\.frame.timestamp)), (depthLinesName, depth.map(\.frame.timestamp))] {
@@ -575,7 +606,6 @@ final class Recording {
         let name = userName ?? "\(formatted(start.startTimeUtc, "yyyy-MM-dd HH:mm:ss")) \(start.camera == .front ? "Front" : "Rear")"
         let times = color.map(\.frame.timestamp) + colorDropped.map(\.timestamp) + depth.map(\.frame.timestamp) + depthDropped.map(\.timestamp)
         let duration = times.max()! - times.min()!
-        let front = start.camera == .front
         let joinedSize = { (segments: [SegmentLine]) in segments.reduce(0) { $0 + $1.size } }
         // ARKit registers scene depth to the captured image.
         let depthToColor: [[[Float]]?] = front ? depth.map(\.depthToColor) : Array(repeating: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]], count: depth.count)
@@ -587,13 +617,17 @@ final class Recording {
         } } ?? color.map(\.intrinsics)
         let members = try [
             json("scan_metadata.json", ScanMetadata(
-                formatVersion: "1.6.0", scanId: id, name: name, startTimeUtc: start.startTimeUtc, durationS: duration, phoneModel: start.phoneModel,
-                phoneId: Nullable(start.phoneId), iosVersion: start.iosVersion, camera: start.camera, frameRate: format.frameRate, recovered: recovered, author: Nullable(start.user))),
+                formatVersion: "1.7.0", scanId: id, name: name, startTimeUtc: start.startTimeUtc, durationS: duration, phoneModel: start.phoneModel,
+                phoneId: Nullable(start.phoneId), iosVersion: start.iosVersion, camera: start.camera, frameRate: format.frameRate, recovered: recovered, author: Nullable(start.user),
+                settings: start.settings, torchMode: start.torchMode,
+                frameCounts: front ? nil : FrameCounts(saved: color.count, rejected: Dictionary(uniqueKeysWithValues: [RejectionReason.motionBlur, .trackingLimited, .noSceneDepth, .writerBusy].map { reason in (reason.rawValue, rejected.filter { $0.reason == reason }.count) })),
+                voxelCounts: front ? nil : Nullable(voxelCounts))),
         ] + members(colorSegments) + [
             json("color_frames_metadata.json", ColorFramesMetadata(
                 file: colorFramesName, size: joinedSize(colorSegments), encoding: FrameCodec.color(width: format.colorWidth, height: format.colorHeight).name, width: format.colorWidth, height: format.colorHeight,
                 pixelFormat: fourCC(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange), ycbcrMatrix: format.colorYCbCrMatrix, frameCount: color.count,
-                frames: color.map(\.frame), dropped: colorDropped.sorted { $0.timestamp < $1.timestamp })),
+                frames: color.map(\.frame), dropped: colorDropped.sorted { $0.timestamp < $1.timestamp },
+                rejected: front ? nil : rejected.map { RejectedWindow(timestamp: $0.timestamp, reason: $0.reason, blurScorePx: $0.blurScorePx) })),
         ] + members(depthSegments) + [
             json("depth_frames_metadata.json", DepthFramesMetadata(
                 file: depthFramesName, size: joinedSize(depthSegments), encoding: FrameCodec.map.name, width: format.depthWidth, height: format.depthHeight,
@@ -609,9 +643,16 @@ final class Recording {
                 frames: depth.map(\.intrinsics), distortions: front ? distortions(depth.map(\.distortion)) : nil)),
             json("extrinsics.json", ExtrinsicsFile(
                 depthToColor: ranges(depthToColor).map { DepthToColor(matrix: $0.value, depthFrameRanges: $0.ranges) },
-                cameraPoses: front ? nil : poses)),
-        ]
+                cameraPoses: front ? nil : poses, rejectedPoses: front ? nil : rejected.map(\.pose))),
+        ] + (front ? [] : [
+            json("imu.json", MotionFile(frequencyHz: 100, samples: motion.sorted { $0.timestamp < $1.timestamp })),
+        ])
         return RecordingInfo(id: id, name: name, namedByUser: userName != nil, startTime: start.startTimeUtc, durationSeconds: duration, camera: start.camera, uploadId: uploadId, user: start.user, target: start.target, members: members, uploaded: false)
+    }
+
+    // A .jsonl file's lines, or none when the file does not exist.
+    private static func linesIfPresent<Line: Decodable>(_ url: URL) throws -> [Line] {
+        try FileManager.default.fileExists(atPath: url.path) ? lines(url) : []
     }
 
     // A .jsonl file's lines, each decoded as a Line.
@@ -731,6 +772,9 @@ private struct Start: Codable {
     // The user recording, nil in a work directory an app before 1.5.2 left, and the config saying where the recording goes, nil before 1.5.0.3.
     let user: String?
     let target: RecordingTarget?
+    // The rear's scan settings and torch mode; nil for the front and in a work directory an app before 1.7.0 left.
+    let settings: ScanSettings?
+    let torchMode: TorchMode?
 }
 
 // A color_frames.jsonl line: a delivered color frame's entries in the JSON files.
@@ -783,6 +827,17 @@ private struct ScanMetadata: Encodable {
     let recovered: Bool
     // The app's user who recorded it; null in a recording an app before 1.5.2 began.
     let author: Nullable<String>
+    // The rear's: the scan settings and torch mode it was recorded with, its saved frames and rejected windows by reason, and its good and failed voxels at Stop, null when it was recovered.
+    let settings: ScanSettings?
+    let torchMode: TorchMode?
+    let frameCounts: FrameCounts?
+    let voxelCounts: Nullable<VoxelCounts>?
+}
+
+// scan_metadata.json's frame counts: the saved color frames, and the rejected windows under each reason.
+private struct FrameCounts: Encodable {
+    let saved: Int
+    let rejected: [String: Int]
 }
 
 // color_frames_metadata.json.
@@ -799,8 +854,10 @@ private struct ColorFramesMetadata: Encodable {
     let frameCount: Int
     let frames: [Frame]
     let dropped: [DroppedFrame]
+    // The rear's rejected windows, in arrival order, each by its best frame.
+    let rejected: [RejectedWindow]?
 
-    // A delivered color frame.
+    // A delivered color frame; a rear frame's stats are keys of the frame itself.
     struct Frame: Codable {
         let timestamp: Double
         let uprightRotationDeg: Int
@@ -808,10 +865,91 @@ private struct ColorFramesMetadata: Encodable {
         let gravity: Nullable<[Double]>
         let gravityTimestamp: Nullable<Double>
         let exposureDurationS: Double
+        let rear: RearStats?
         // The frame as stored in the file, and the SHA-256 of its decoded bytes.
         let compressedSize: Int
         let rawSha256: String
+
+        private enum CodingKeys: String, CodingKey {
+            case timestamp, uprightRotationDeg, gravity, gravityTimestamp, exposureDurationS, compressedSize, rawSha256
+            // Present exactly in a rear frame.
+            case blurScorePx
+        }
+
+        init(timestamp: Double, uprightRotationDeg: Int, gravity: Nullable<[Double]>, gravityTimestamp: Nullable<Double>, exposureDurationS: Double, rear: RearStats?, compressedSize: Int, rawSha256: String) {
+            (self.timestamp, self.uprightRotationDeg, self.gravity, self.gravityTimestamp, self.exposureDurationS) = (timestamp, uprightRotationDeg, gravity, gravityTimestamp, exposureDurationS)
+            (self.rear, self.compressedSize, self.rawSha256) = (rear, compressedSize, rawSha256)
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            timestamp = try c.decode(Double.self, forKey: .timestamp)
+            uprightRotationDeg = try c.decode(Int.self, forKey: .uprightRotationDeg)
+            gravity = try c.decode(Nullable<[Double]>.self, forKey: .gravity)
+            gravityTimestamp = try c.decode(Nullable<Double>.self, forKey: .gravityTimestamp)
+            exposureDurationS = try c.decode(Double.self, forKey: .exposureDurationS)
+            rear = c.contains(.blurScorePx) ? try RearStats(from: decoder) : nil
+            compressedSize = try c.decode(Int.self, forKey: .compressedSize)
+            rawSha256 = try c.decode(String.self, forKey: .rawSha256)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(timestamp, forKey: .timestamp)
+            try c.encode(uprightRotationDeg, forKey: .uprightRotationDeg)
+            try c.encode(gravity, forKey: .gravity)
+            try c.encode(gravityTimestamp, forKey: .gravityTimestamp)
+            try c.encode(exposureDurationS, forKey: .exposureDurationS)
+            try rear?.encode(to: encoder)
+            try c.encode(compressedSize, forKey: .compressedSize)
+            try c.encode(rawSha256, forKey: .rawSha256)
+        }
     }
+
+    // A rear frame's stats: its ISO (null when the frame's EXIF has none), blur score in px, gyro rotation rate in rad/s, camera speed in m/s, median valid depth in m, the exposure cap active when it was captured in s, and whether the torch was on.
+    struct RearStats: Codable {
+        let iso: Nullable<Double>
+        let blurScorePx: Double
+        let rotationRateRadS: Double
+        let speedMPerS: Double
+        let medianDepthM: Double
+        let exposureCapS: Double
+        let torchOn: Bool
+
+        init(_ stats: RearFrameStats) {
+            (iso, blurScorePx, rotationRateRadS, speedMPerS) = (Nullable(stats.iso), stats.blurScorePx, stats.rotationRateRadS, stats.speedMS)
+            (medianDepthM, exposureCapS, torchOn) = (stats.medianDepthM, stats.exposureCapS, stats.torchOn)
+        }
+    }
+}
+
+// A rejected window in color_frames_metadata.json: its best frame's timestamp, why the window was rejected, and that frame's blur score, null when it could not be computed.
+private struct RejectedWindow: Encodable {
+    let timestamp: Double
+    let reason: RejectionReason
+    let blurScorePx: Nullable<Double>
+}
+
+// A rejected.jsonl line: a rejected window's entries in the JSON files, its best frame's pose going to extrinsics.json.
+private struct RejectedLine: Codable {
+    let timestamp: Double
+    let reason: RejectionReason
+    let blurScorePx: Nullable<Double>
+    let pose: CameraPose
+}
+
+// An imu.jsonl line, and a sample in imu.json: a device-motion sample's timestamp, rotation rate in rad/s, user acceleration and gravity in g, in the phone's device frame.
+private struct MotionLine: Codable {
+    let timestamp: Double
+    let rotationRateRadS: [Double]
+    let userAccelerationG: [Double]
+    let gravityG: [Double]
+}
+
+// imu.json.
+private struct MotionFile: Encodable {
+    let frequencyHz: Double
+    let samples: [MotionLine]
 }
 
 // A segments.jsonl line: a closed segment of a frames file.
@@ -931,8 +1069,9 @@ private struct DistortionRanges: Encodable {
 // extrinsics.json.
 private struct ExtrinsicsFile: Encodable {
     let depthToColor: [DepthToColor]
-    // The rear's: each color frame's.
+    // The rear's: each color frame's, and each rejected window's best frame's, in color_frames_metadata.json's rejected order.
     let cameraPoses: [CameraPose]?
+    let rejectedPoses: [CameraPose]?
 }
 
 // A transform from the depth camera to the color camera, rows 0-2 row-major, with the runs of depth maps it applies to.

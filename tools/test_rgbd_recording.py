@@ -1,4 +1,4 @@
-"""Tests the tools on tiny synthetic front and rear recordings laid out exactly as their format says, format 1.4.8 and 1.4.7 tars and 1.5.0.2 and 1.5.0.3 tars encoded as the app encodes them: the reader's rows, its frames memory-mapped in place inside the tar, the rear poses and the YCbCr to BGR conversion against values worked out by hand, a 1.4.8 recording's intrinsics, distortions, depth-to-color transforms, recorded checksums and Float16 depth, that it still reads a "1.4.0" tar, whose color.csv lacks the three columns 1.4.3 added, and that it rejects a tar that is not laid out as its format says; decode_recording's output files; that inspect_recording runs on both formats with every check passing but the two edge alignments, which need real images, and fails a 1.4.8 recording whose checksum or distortion runs are wrong; inspect_recording's spatial alignment on a larger synthetic rear tar whose color and depth show the same rectangles, through the recorded intrinsics, through deliberately wrong ones, and with its depth's near rectangles fattened; a 1.5.0.2 recording's frames decoded to exactly the frames the app encoded, inspect_recording's lossless check passing on it and failing on a wrong raw SHA-256, and the reader rejecting compressed sizes that do not sum to their member; a 1.5.0.3 recording, its frame members' SHA-256s not recorded, read and inspected as 1.5.0.2; and server/receive.py storing a recording uploaded in segments under the phone's key into the data root each request names, as one tar named by its manifest's scan_id, its segments joined, and refusing a missing or bad data root, and answering whether a recording is stored and which recordings the data root holds.
+"""Tests the tools on tiny synthetic front and rear recordings laid out exactly as their format says, format 1.4.8 and 1.4.7 tars and 1.5.0.2 and 1.5.0.3 tars encoded as the app encodes them: the reader's rows, its frames memory-mapped in place inside the tar, the rear poses and the YCbCr to BGR conversion against values worked out by hand, a 1.4.8 recording's intrinsics, distortions, depth-to-color transforms, recorded checksums and Float16 depth, that it still reads a "1.4.0" tar, whose color.csv lacks the three columns 1.4.3 added, and that it rejects a tar that is not laid out as its format says; decode_recording's output files; that inspect_recording runs on both formats with every check passing but the two edge alignments, which need real images, and fails a 1.4.8 recording whose checksum or distortion runs are wrong; inspect_recording's spatial alignment on a larger synthetic rear tar whose color and depth show the same rectangles, through the recorded intrinsics, through deliberately wrong ones, and with its depth's near rectangles fattened; a 1.5.0.2 recording's frames decoded to exactly the frames the app encoded, inspect_recording's lossless check passing on it and failing on a wrong raw SHA-256, and the reader rejecting compressed sizes that do not sum to their member; a 1.5.0.3 recording, its frame members' SHA-256s not recorded, read and inspected as 1.5.0.2; and server/receive.py storing a recording uploaded in segments under the phone's key into the data root each request names, as one tar named by its manifest's scan_id, its segments joined, and refusing a missing or bad data root, and answering whether a recording is stored and which recordings the data root holds; a 1.7.0 front recording read as 1.6.0's, and a 1.7.0 rear one's active scanning (each saved frame's blur score, ISO, motion, median depth, exposure cap and torch, the rejected windows with their poses, the motion samples, the settings and the counts) read, inspected and refused when laid out otherwise, inspect_recording failing a saved frame above the blur limit and counts that disagree; and blur_scores' omega, v, Z and blur score against the poses' rotation worked out with cv2.Rodrigues, a frame without same-instant depth left without a score, and the frames exposed longer than their recorded cap.
 
 Usage, from the repository's root: python -m pytest tools/test_rgbd_recording.py
 """
@@ -21,8 +21,9 @@ import numpy as np
 import pytest
 
 from decode_recording import decode
+from blur_scores import blur_scores, over_cap
 from inspect_recording import inspect, spatial_alignment
-from rgbd_recording import COLOR_KEYS, DEPTH_HEADERS, DEPTH_KEYS, INTRINSICS, YCBCR_MATRICES, Recording, app_version, color_header
+from rgbd_recording import ACTIVE_SCANNING_KEYS, COLOR_KEYS, DEPTH_HEADERS, DEPTH_KEYS, INTRINSICS, YCBCR_MATRICES, Recording, app_version, color_header
 from server.receive import make_handler
 
 COLOR_WIDTH, COLOR_HEIGHT = 8, 6
@@ -42,6 +43,15 @@ SHA256_CHECK = "each frame member's size and SHA-256, read from inside the tar, 
 SIZE_CHECK = "each frame member's size, read from inside the tar, is the one its frames metadata records"
 DISTORTION_CHECK = "every color and depth frame has a distortion and every depth frame a depth_to_color, the runs covering each frame exactly once"
 LOSSLESS_CHECK = "every frame decodes losslessly: each decoded color frame, depth map and confidence map has the SHA-256 the app took of its bytes before encoding them"
+BLUR_LIMIT_CHECK = "every saved frame has normal tracking and a blur score within the recorded blur limit"
+FRAME_COUNTS_CHECK = "scan_metadata.json's frame_counts are the saved frames and the rejected windows by reason"
+# A 1.7.0 rear recording's settings, the task's defaults; its saved frames' ISO (frame 1 without one), blur score and exposure cap (frame 2's 1/250 s, shorter than the synthetic 1/120 s exposure); its rejected windows, 1/60 s after instants 1 and 3; and its motion samples at 100 Hz over the frames.
+SETTINGS = {"exposure_caps_s": [1 / 250, 1 / 125, 1 / 60], "iso_step_longer_above": 1600, "iso_step_shorter_below": 640, "iso_hold_s": 1.0, "blur_limit_px": 3.0, "voxel_size_m": 0.1, "min_depth_m": 0.3, "max_depth_m": 4.0, "good_voxel_saved_frames": 3}
+ACTIVE_ISO = [400, None, 800, 1600]
+ACTIVE_BLUR = [0.5, 1.25, 2.0, 3.0]
+ACTIVE_CAP = [1 / 60, 1 / 60, 1 / 250, 1 / 60]
+REJECTED = [(1, "motion_blur", 4.5), (3, "tracking_limited", None)]
+IMU_SAMPLES = 15
 # The synthetic format 1.4.8 front recordings' two calibrations, both centered at REFERENCE_CENTER at the reference dimensions, each lookup table with its inverse: the first applies to the frames before instant 2, the second to the rest, so each stream's runs are frames [0, 1] and [2, 3].
 REFERENCE_CENTER = np.array([7.7, 5.6], np.float32)
 DISTORTION_TABLES = [([0, 0.001, 0.002], [0, -0.001, -0.002]), ([0, 0.0011, 0.0021], [0, -0.0011, -0.0021])]
@@ -283,9 +293,9 @@ def write_tar(path: Path, rec_id: str, files: Dict[str, bytes]) -> Path:
 
 
 def synthetic_tar(folder: Path, camera: str, matrix: str, version: str) -> Path:
-    """The synthetic recording of the camera as a format 1.4.7, 1.4.8, 1.5.0.2, 1.5.0.3, 1.5.2 or 1.6.0 tar."""
-    assert version in ("1.4.7", "1.4.8", "1.5.0.2", "1.5.0.3", "1.5.2", "1.6.0"), version
-    files = {"1.4.7": lambda: members(camera, matrix, PATCH), "1.4.8": lambda: members_1_4_8(camera, matrix), "1.5.0.2": lambda: members_1_5_0_2(camera, matrix), "1.5.0.3": lambda: members_1_5_0_3(camera, matrix), "1.5.2": lambda: members_1_5_2(camera, matrix), "1.6.0": lambda: members_1_6_0(camera, matrix)}[version]()
+    """The synthetic recording of the camera as a format 1.4.7, 1.4.8, 1.5.0.2, 1.5.0.3, 1.5.2, 1.6.0 or 1.7.0 tar."""
+    assert version in ("1.4.7", "1.4.8", "1.5.0.2", "1.5.0.3", "1.5.2", "1.6.0", "1.7.0"), version
+    files = {"1.4.7": lambda: members(camera, matrix, PATCH), "1.4.8": lambda: members_1_4_8(camera, matrix), "1.5.0.2": lambda: members_1_5_0_2(camera, matrix), "1.5.0.3": lambda: members_1_5_0_3(camera, matrix), "1.5.2": lambda: members_1_5_2(camera, matrix), "1.6.0": lambda: members_1_6_0(camera, matrix), "1.7.0": lambda: members_1_7_0(camera, matrix)}[version]()
     return write_tar(folder / f"{recording_id(camera)}.tar", recording_id(camera), files)
 
 
@@ -423,6 +433,23 @@ def members_1_5_2(camera: str, matrix: str) -> Dict[str, bytes]:
 def members_1_6_0(camera: str, matrix: str) -> Dict[str, bytes]:
     """Each member of a format 1.6.0 recording's tar: members_1_5_2's, under its own format_version."""
     return with_json(members_1_5_2(camera, matrix), "scan_metadata.json", {"format_version": "1.6.0"})
+
+
+def members_1_7_0(camera: str, matrix: str) -> Dict[str, bytes]:
+    """Each member of a format 1.7.0 recording's tar: members_1_6_0's under its own format_version and, for the rear, active scanning: every saved frame with normal tracking and its ACTIVE_SCANNING_KEYS, the REJECTED windows with their poses, IMU_SAMPLES motion samples at 100 Hz in imu.json, and the SETTINGS, torch mode and counts in scan_metadata.json."""
+    files = with_json(members_1_6_0(camera, matrix), "scan_metadata.json", {"format_version": "1.7.0"})
+    if camera == "front":
+        return files
+    color, extrinsics = json.loads(files["color_frames_metadata.json"]), json.loads(files["extrinsics.json"])
+    color["frames"] = [f | {"iso": iso, "blur_score_px": blur, "rotation_rate_rad_s": 0.1 * n, "speed_m_per_s": 0.05 * n, "median_depth_m": 1.0 + 0.1 * n, "exposure_cap_s": cap, "torch_on": n == 3} for n, (f, iso, blur, cap) in enumerate(zip(color["frames"], ACTIVE_ISO, ACTIVE_BLUR, ACTIVE_CAP, strict=True))]
+    color["rejected"] = [{"timestamp": float(TIMES[i]) + 1 / 60, "reason": reason, "blur_score_px": blur} for i, reason, blur in REJECTED]
+    for p in extrinsics["camera_poses"]:
+        p["tracking_state"] = "normal"
+    extrinsics["rejected_poses"] = [{"tracking_state": "normal" if reason == "motion_blur" else "limited_excessive_motion", "world_from_camera": [json_float32(r) for r in pose(i)]} for i, reason, _ in REJECTED]
+    imu = {"frequency_hz": 100, "samples": [{"timestamp": float(TIMES[0]) + j / 100, "rotation_rate_rad_s": [0.01 * j, 0.0, -0.01], "user_acceleration_g": [0.0, 0.02, 0.0], "gravity_g": [0.0, -1.0, 0.0]} for j in range(IMU_SAMPLES)]}
+    scan = {"settings": SETTINGS, "torch_mode": "auto", "frame_counts": {"saved": FRAMES, "rejected": {"motion_blur": 1, "tracking_limited": 1, "no_scene_depth": 0, "writer_busy": 0}}, "voxel_counts": {"good": 10, "failed": 3}}
+    files = with_json(files, "scan_metadata.json", scan)
+    return files | {"color_frames_metadata.json": json.dumps(color, indent=2).encode(), "extrinsics.json": json.dumps(extrinsics, indent=2).encode(), "imu.json": json.dumps(imu, indent=2).encode()}
 
 
 def with_json(files: Dict[str, bytes], name: str, update: Dict) -> Dict[str, bytes]:
@@ -581,7 +608,7 @@ def test_reader_rejects_other_formats(tmp_path: Path, change: str) -> None:
 
 # The rear's depth is always Float32: ARKit delivers scene depth in no other type.
 # Apps before v1.6.0 stored their version without the leading "1.".
-@pytest.mark.parametrize("stored, version", [("4.0", "1.4.0"), ("4.8", "1.4.8"), ("5.0.3", "1.5.0.3"), ("5.2", "1.5.2"), ("1.6.0", "1.6.0")])
+@pytest.mark.parametrize("stored, version", [("4.0", "1.4.0"), ("4.8", "1.4.8"), ("5.0.3", "1.5.0.3"), ("5.2", "1.5.2"), ("1.6.0", "1.6.0"), ("1.7.0", "1.7.0")])
 def test_app_version(stored: str, version: str) -> None:
     assert app_version(stored) == version
 
@@ -746,7 +773,7 @@ def test_decode(tmp_path: Path, camera: str, version: str) -> None:
     assert summary["format_version"] == version and summary["source"] == tar_path.name
 
 
-@pytest.mark.parametrize("camera, version, depth_format", [("front", "1.4.7", "fdep"), ("rear", "1.4.7", "fdep"), ("front", "1.4.8", "fdep"), ("front", "1.4.8", "hdep"), ("rear", "1.4.8", "fdep"), ("front", "1.5.0.2", "fdep"), ("rear", "1.5.0.2", "fdep"), ("front", "1.5.0.3", "fdep"), ("rear", "1.5.0.3", "fdep"), ("front", "1.5.2", "fdep"), ("rear", "1.5.2", "fdep"), ("front", "1.6.0", "fdep"), ("rear", "1.6.0", "fdep")])
+@pytest.mark.parametrize("camera, version, depth_format", [("front", "1.4.7", "fdep"), ("rear", "1.4.7", "fdep"), ("front", "1.4.8", "fdep"), ("front", "1.4.8", "hdep"), ("rear", "1.4.8", "fdep"), ("front", "1.5.0.2", "fdep"), ("rear", "1.5.0.2", "fdep"), ("front", "1.5.0.3", "fdep"), ("rear", "1.5.0.3", "fdep"), ("front", "1.5.2", "fdep"), ("rear", "1.5.2", "fdep"), ("front", "1.6.0", "fdep"), ("rear", "1.6.0", "fdep"), ("front", "1.7.0", "fdep"), ("rear", "1.7.0", "fdep")])
 def test_inspect(tmp_path: Path, camera: str, version: str, depth_format: str) -> None:
     if depth_format == "fdep":
         tar_path = synthetic_tar(tmp_path, camera, "ITU_R_601_4", version)
@@ -758,8 +785,115 @@ def test_inspect(tmp_path: Path, camera: str, version: str, depth_format: str) -
     # The synthetic frames are too few and too small for the two edge alignments, which may fail; every other check holds on a recording laid out as the format says.
     assert {name for name, ok in checks.items() if not ok} <= {ALIGNMENT_CHECK, SPATIAL_ALIGNMENT_CHECK}, checks
     # 1.4.8 records each frame member's size and SHA-256, and no longer the row strides or calibration.jsonl; 1.5.0.2 also each frame's raw SHA-256.
-    assert (SHA256_CHECK in checks) == (version in ("1.4.8", "1.5.0.2")) and (SIZE_CHECK in checks) == (version in ("1.5.0.3", "1.5.2", "1.6.0")) and (DISTORTION_CHECK in checks) == (version != "1.4.7" and camera == "front") and (LOSSLESS_CHECK in checks) == (version in ("1.5.0.2", "1.5.0.3", "1.5.2", "1.6.0")), checks
+    assert (SHA256_CHECK in checks) == (version in ("1.4.8", "1.5.0.2")) and (SIZE_CHECK in checks) == (version in ("1.5.0.3", "1.5.2", "1.6.0", "1.7.0")) and (DISTORTION_CHECK in checks) == (version != "1.4.7" and camera == "front") and (LOSSLESS_CHECK in checks) == (version in ("1.5.0.2", "1.5.0.3", "1.5.2", "1.6.0", "1.7.0")), checks
+    # Only a 1.7.0 rear recording records active scanning.
+    assert (BLUR_LIMIT_CHECK in checks) == (FRAME_COUNTS_CHECK in checks) == (version == "1.7.0" and camera == "rear"), checks
     assert not any("bytes per row" in name or "calibration.jsonl" in name for name in checks) if version != "1.4.7" else any("bytes per row" in name for name in checks), checks
+
+
+@pytest.mark.parametrize("camera", ["front", "rear"])
+def test_reader_1_7_0(tmp_path: Path, camera: str) -> None:
+    files = members_1_7_0(camera, "ITU_R_709_2")
+    tar_path = write_tar(tmp_path / f"{recording_id(camera)}.tar", recording_id(camera), files)
+    rec = Recording(str(tar_path))
+
+    assert rec.format_version == "1.7.0" and rec.encoded
+    if camera == "front":
+        # The front keeps 1.6.0's files.
+        assert rec.rejected is None and rec.imu is None and rec.settings is None and rec.torch_mode is None and rec.frame_counts is None and rec.voxel_counts is None
+        assert all(list(r) == COLOR_KEYS["front"] for r in rec.color_rows)
+        return
+    assert all(list(r) == COLOR_KEYS["rear"] + ACTIVE_SCANNING_KEYS for r in rec.color_rows)
+    assert [r["iso"] for r in rec.colors] == ["400", "", "800", "1600"] and [float(r["blur_score_px"]) for r in rec.colors] == ACTIVE_BLUR
+    assert [float(r["exposure_cap_s"]) for r in rec.colors] == ACTIVE_CAP and [r["torch_on"] for r in rec.colors] == ["0", "0", "0", "1"]
+    assert [float(r["speed_m_per_s"]) for r in rec.colors] == [0.05 * n for n in range(FRAMES)] and [float(r["median_depth_m"]) for r in rec.colors] == [1.0 + 0.1 * n for n in range(FRAMES)]
+    # A dropped row keeps every active scanning cell empty.
+    assert all(r[k] == "" for r in rec.color_rows if r["index"] == "-1" for k in ACTIVE_SCANNING_KEYS)
+    assert [(r["timestamp"], r["reason"], r["blur_score_px"], r["tracking_state"]) for r in rec.rejected] == [(float(TIMES[1]) + 1 / 60, "motion_blur", 4.5, "normal"), (float(TIMES[3]) + 1 / 60, "tracking_limited", None, "limited_excessive_motion")]
+    assert np.allclose(rec.rejected[1]["world_from_camera"], np.vstack([pose(3), [0, 0, 0, 1]]), rtol=0, atol=1e-7)
+    assert rec.imu["frequency_hz"] == 100 and rec.imu["timestamp"].shape == (IMU_SAMPLES,) and all(rec.imu[k].shape == (IMU_SAMPLES, 3) for k in ("rotation_rate_rad_s", "user_acceleration_g", "gravity_g"))
+    assert np.allclose(np.diff(rec.imu["timestamp"]), 0.01) and rec.imu["rotation_rate_rad_s"][2].tolist() == [0.02, 0.0, -0.01]
+    assert rec.settings == SETTINGS and rec.torch_mode == "auto" and rec.voxel_counts == {"good": 10, "failed": 3}
+    assert rec.frame_counts == {"saved": FRAMES, "rejected": {"motion_blur": 1, "tracking_limited": 1, "no_scene_depth": 0, "writer_busy": 0}}
+
+
+@pytest.mark.parametrize("change", ["missing_imu", "rejected_poses", "settings", "frame_key", "reason", "rejected_on_1_6_0"])
+def test_reader_rejects_other_1_7_0_tars(tmp_path: Path, change: str) -> None:
+    files = members_1_7_0("rear", "ITU_R_709_2")
+    color, extrinsics = json.loads(files["color_frames_metadata.json"]), json.loads(files["extrinsics.json"])
+    if change == "missing_imu":
+        del files["imu.json"]
+    elif change == "rejected_poses":
+        # One pose fewer than rejected windows.
+        files = with_json(files, "extrinsics.json", {"rejected_poses": extrinsics["rejected_poses"][:1]})
+    elif change == "settings":
+        files = with_json(files, "scan_metadata.json", {"settings": {k: v for k, v in SETTINGS.items() if k != "iso_hold_s"}})
+    elif change == "frame_key":
+        # speed_m_s, the key the app does not write.
+        color["frames"][0]["speed_m_s"] = color["frames"][0].pop("speed_m_per_s")
+        files = with_json(files, "color_frames_metadata.json", {"frames": color["frames"]})
+    elif change == "reason":
+        color["rejected"][0]["reason"] = "late"
+        files = with_json(files, "color_frames_metadata.json", {"rejected": color["rejected"]})
+    else:
+        # A 1.6.0 recording records no active scanning.
+        files = with_json(files, "scan_metadata.json", {"format_version": "1.6.0"})
+    tar_path = write_tar(tmp_path / "recording.tar", recording_id("rear"), files)
+
+    with pytest.raises(AssertionError):
+        Recording(tar_path)
+
+
+@pytest.mark.parametrize("change", ["blur", "counts"])
+def test_inspect_fails_1_7_0(tmp_path: Path, change: str) -> None:
+    files = members_1_7_0("rear", "ITU_R_601_4")
+    if change == "blur":
+        # A saved frame above the 3.0 px limit, which the app never saves.
+        color = json.loads(files["color_frames_metadata.json"])
+        color["frames"][1]["blur_score_px"] = 3.5
+        files = with_json(files, "color_frames_metadata.json", {"frames": color["frames"]})
+        failing = BLUR_LIMIT_CHECK
+    else:
+        files = with_json(files, "scan_metadata.json", {"frame_counts": {"saved": FRAMES, "rejected": {"motion_blur": 2, "tracking_limited": 1, "no_scene_depth": 0, "writer_busy": 0}}})
+        failing = FRAME_COUNTS_CHECK
+
+    checks = inspect(write_tar(tmp_path / "recording.tar", recording_id("rear"), files))
+
+    assert {name for name, ok in checks.items() if not ok} - {ALIGNMENT_CHECK, SPATIAL_ALIGNMENT_CHECK} == {failing}, checks
+
+
+@pytest.mark.parametrize("version", ["1.6.0", "1.7.0"])
+def test_blur_scores(tmp_path: Path, version: str) -> None:
+    rec = Recording(synthetic_tar(tmp_path, "rear", "ITU_R_709_2", version))
+
+    scores = blur_scores(rec)
+
+    # Rear color frames 0 to 3 are instants 0, 1, 3 and 4; depth maps 0 to 3 instants 0, 1, 2 and 4, so color frame 2 has no same-instant depth.
+    instants, depth_of = [0, 1, 3, 4], {0: 0, 1: 1, 3: 3}
+    maps = depth_maps()
+    assert [s["index"] for s in scores] == list(range(FRAMES))
+    assert all(scores[0][k] is None for k in ("omega_rad_s", "v_m_per_s", "blur_score_px"))
+    for n in range(1, FRAMES):
+        a, b = pose(instants[n - 1]), pose(instants[n])
+        dt = float(TIMES[instants[n]]) - float(TIMES[instants[n - 1]])
+        # The relative rotation's angle, from its axis-angle vector.
+        rotation, _ = cv2.Rodrigues(a[:, :3].astype(np.float64).T @ b[:, :3].astype(np.float64))
+        omega, v = float(np.linalg.norm(rotation)) / dt, float(np.linalg.norm(b[:, 3].astype(np.float64) - a[:, 3])) / dt
+        assert np.isclose(scores[n]["omega_rad_s"], omega, rtol=1e-5) and np.isclose(scores[n]["v_m_per_s"], v, rtol=1e-5), (n, scores[n], omega, v)
+        if n not in depth_of:
+            assert scores[n]["median_depth_m"] is None and scores[n]["blur_score_px"] is None
+            continue
+        m = maps[depth_of[n]]
+        z = float(np.median(m[np.isfinite(m) & (m > 0)].astype(np.float64)))
+        fx = float(color_intrinsics(instants[n])[0])
+        assert np.isclose(scores[n]["median_depth_m"], z) and np.isclose(scores[n]["blur_score_px"], 1 / 120 * fx * (omega + v / z), rtol=1e-5), (n, scores[n])
+    # Only 1.7.0 records the caps: frame 2's 1/250 s is shorter than its 1/120 s exposure.
+    assert [f["index"] for f in over_cap(rec)] == ([2] if version == "1.7.0" else [])
+
+
+def test_blur_scores_refuses_front(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError):
+        blur_scores(Recording(synthetic_tar(tmp_path, "front", "ITU_R_709_2", "1.7.0")))
 
 
 @pytest.mark.parametrize("camera", ["front", "rear"])

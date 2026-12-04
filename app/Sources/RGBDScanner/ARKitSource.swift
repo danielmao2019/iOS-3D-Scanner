@@ -2,31 +2,68 @@ import ARKit
 import AVFoundation
 import UIKit
 
-// The rear LiDAR camera through an ARSession running world tracking with scene depth and autofocus: each ARFrame carries the color image, the camera's pose, the LiDAR depth registered to the image, unsmoothed (sceneDepth), and the depth's confidence, all at the frame's timestamp. ARKit runs at its video format's rate, which tracking relies on; the screen shows every frame, and the sink gets the frames StreamFormat.framesPerSecond apart.
+// An ARKit frame of the window being filled, as frame selection measured it.
+final class ArkitWindowFrame {
+    let timestamp: TimeInterval
+    let pose: Pose
+    let normalTracking: Bool
+    let hasDepth: Bool
+    // t * fx * (omega + v / Z); nil when the frame has no depth reading, no previous frame or no motion sample.
+    let blurScorePx: Double?
+    let rotationRateRadS: Double?
+    let speedMS: Double?
+    let medianDepthM: Double?
+    let iso: Double?
+    // The frame itself, kept only while it is its window's best candidate to save, so at most one ARFrame is held.
+    var frame: ARFrame?
+
+    init(timestamp: TimeInterval, pose: Pose, normalTracking: Bool, hasDepth: Bool, blurScorePx: Double?, rotationRateRadS: Double?, speedMS: Double?, medianDepthM: Double?, iso: Double?) {
+        (self.timestamp, self.pose, self.normalTracking, self.hasDepth) = (timestamp, pose, normalTracking, hasDepth)
+        (self.blurScorePx, self.rotationRateRadS, self.speedMS, self.medianDepthM, self.iso) = (blurScorePx, rotationRateRadS, speedMS, medianDepthM, iso)
+    }
+
+    // Whether it can be saved: normal tracking and a depth map.
+    var isCandidate: Bool { normalTracking && hasDepth }
+}
+
+// The rear LiDAR camera through an ARSession running world tracking with scene depth, scene reconstruction and autofocus: each ARFrame carries the color image, the camera's pose, the LiDAR depth registered to the image, unsmoothed (sceneDepth), and the depth's confidence, all at the frame's timestamp. ARKit runs at its video format's 60 fps, which tracking relies on, and the screen shows every frame with the reconstructed mesh over it while recording. While recording, the frames are taken in windows of 1/15 s, 4 ARKit frames each: of a window's frames with normal tracking and a depth map, the one with the lowest blur score is saved, with its own depth, confidence and pose, when that score is within the blur limit and the writer takes it; otherwise the window is rejected and nothing of it is written. While not recording, the sink gets the depth of every 4th frame, for the depth view and the stats.
 final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
     let device: AVCaptureDevice
     var preview: UIView { display }
-    private let display = SampleBufferView()
+    private let display: RearPreview
     private let session = ARSession()
     private let videoFormat: ARConfiguration.VideoFormat
     private weak var sink: CaptureSink?
     private let queue: DispatchQueue
+    // The motion sample nearest a timestamp, from the recorder's motion tracker.
+    private let motion: (TimeInterval) -> MotionSample?
+    private let exposure: ExposureController
+    // The region map of the recording in progress.
+    private let coverage = Coverage()
+    // ARKit frames per saved-frame window: 60 / 15.
+    private let framesPerWindow: Int
 
     // Owned by queue: the start's ready, until the first frame with scene depth gives the stream format.
     private var pendingReady: ((Result<StreamFormat, Error>) -> Void)?
-    // Owned by queue: the timestamp of the last frame handed to the sink.
+    // Owned by queue: the timestamp of the last frame whose depth went to the sink while not recording.
     private var lastHandedOver: TimeInterval?
+    // Owned by queue: the previous ARKit frame's camera position and timestamp, for the speed v.
+    private var previousPosition: (position: SIMD3<Float>, time: TimeInterval)?
+    // Owned by queue: the recording's settings, while recording, its first frame's timestamp and the window being filled.
+    private var recording: ScanSettings?
+    private var recordingStart: TimeInterval?
+    private var window: (index: Int, frames: [ArkitWindowFrame])?
 
     // The session delivers its frames on queue.
-    init(sink: CaptureSink, queue: DispatchQueue) {
-        // The world-tracking video format with the largest captured image, then the highest frame rate, among those with the scene depth map's 4:3 aspect ratio (256×192), since the depth intrinsics are carried over from the color image.
+    init(sink: CaptureSink, queue: DispatchQueue, motion: @escaping (TimeInterval) -> MotionSample?) {
+        // The world-tracking video format with the largest captured image, then the highest frame rate, among those with the scene depth map's 4:3 aspect ratio (256x192), since the depth intrinsics are carried over from the color image.
         let formats = ARWorldTrackingConfiguration.supportedVideoFormats.filter { $0.imageResolution.width * 3 == $0.imageResolution.height * 4 }
         guard let videoFormat = formats.max(by: { a, b in
             (a.imageResolution.width * a.imageResolution.height, a.framesPerSecond) < (b.imageResolution.width * b.imageResolution.height, b.framesPerSecond)
         }) else { preconditionFailure("world tracking has no 4:3 video format") }
-        // Handing over every n-th frame keeps the handed-over frames evenly spaced.
+        // A window holds a whole number of ARKit frames.
         precondition(videoFormat.framesPerSecond % StreamFormat.framesPerSecond == 0, "ARKit's \(videoFormat.framesPerSecond) fps is not a multiple of \(StreamFormat.framesPerSecond) fps")
-        // The camera ARKit captures through, whose rotation gives each color frame's upright rotation.
+        // The camera ARKit captures through, whose rotation gives each color frame's upright rotation and whose exposure cap and torch the recording sets.
         guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { preconditionFailure("world tracking names no primary camera") }
         precondition(device.deviceType == videoFormat.captureDeviceType && device.position == videoFormat.captureDevicePosition,
                      "ARKit's primary camera \(device.deviceType.rawValue) is not its video format's \(videoFormat.captureDeviceType.rawValue)")
@@ -34,6 +71,10 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         self.device = device
         self.sink = sink
         self.queue = queue
+        self.motion = motion
+        framesPerWindow = videoFormat.framesPerSecond / StreamFormat.framesPerSecond
+        exposure = ExposureController(device: device)
+        display = RearPreview(session: session, coverage: coverage)
         super.init()
         session.delegate = self
         session.delegateQueue = queue
@@ -44,10 +85,13 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         configuration.videoFormat = videoFormat
         // Unsmoothed depth: .smoothedSceneDepth would average it over time.
         configuration.frameSemantics = [.sceneDepth]
+        // The mesh the region map is drawn on.
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { configuration.sceneReconstruction = .mesh }
         configuration.isAutoFocusEnabled = true
         queue.sync {
             pendingReady = ready
             lastHandedOver = nil
+            previousPosition = nil
         }
         session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
@@ -57,41 +101,172 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         queue.sync { pendingReady = nil }
     }
 
+    // Starts frame selection, the exposure ladder, the torch's auto trigger and an empty region map; on queue.
+    func beginRecording(settings: ScanSettings, torchMode: TorchMode) {
+        recording = settings
+        recordingStart = nil
+        window = nil
+        coverage.reset(settings: settings)
+        exposure.begin(settings: settings, torchMode: torchMode)
+        DispatchQueue.main.async { self.display.showsMesh = true }
+    }
+
+    // Decides the window being filled, ends the auto triggers and returns the region map's counts; on queue, before the recorder lets the recording go.
+    func endRecording() -> VoxelCounts {
+        if let window { decide(window.frames) }
+        window = nil
+        recording = nil
+        exposure.end()
+        DispatchQueue.main.async { self.display.showsMesh = false }
+        return coverage.counts()
+    }
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        let time = CMTime(seconds: frame.timestamp, preferredTimescale: 1_000_000_000)
-        let image = frame.capturedImage
         if let ready = pendingReady {
             // The first frames of a session can come before scene depth.
             guard let depth = frame.sceneDepth else { return }
             pendingReady = nil
-            ready(streamFormat(image: image, depth: depth))
+            exposure.apply(settings: recording ?? ScanSettings.load())
+            ready(streamFormat(image: frame.capturedImage, depth: depth))
         }
-        display.show(image, at: time)
-        // Half of ARKit's frame interval of slack hands over the frame that is due even when its timestamp comes slightly early.
-        if let lastHandedOver, frame.timestamp - lastHandedOver < 1 / Double(StreamFormat.framesPerSecond) - 0.5 / Double(videoFormat.framesPerSecond) { return }
-        lastHandedOver = frame.timestamp
-        let camera = frame.camera
-        sink?.captured(color: ColorSample(
-            time: time,
-            image: image,
-            intrinsics: camera.intrinsics,
-            exposureDuration: camera.exposureDuration,
-            pose: Pose(trackingState: Self.describe(camera.trackingState), worldFromCamera: camera.transform)))
-        guard let depth = frame.sceneDepth else {
-            sink?.droppedDepth(at: time, reason: "no_scene_depth")
+        let measured = measure(frame)
+        guard recording != nil else {
+            // Half of ARKit's frame interval of slack hands over the frame that is due even when its timestamp comes slightly early.
+            if let lastHandedOver, frame.timestamp - lastHandedOver < 1 / Double(StreamFormat.framesPerSecond) - 0.5 / Double(videoFormat.framesPerSecond) { return }
+            lastHandedOver = frame.timestamp
+            if let depth = depthSample(frame) { sink?.captured(depth: depth) }
             return
         }
+        exposure.observe(iso: measured.iso, at: frame.timestamp)
+        // A frame's window from its timestamp, so a frame ARKit skipped leaves its window one frame short.
+        let start = recordingStart ?? frame.timestamp
+        recordingStart = start
+        let index = Int(((frame.timestamp - start) * Double(videoFormat.framesPerSecond)).rounded()) / framesPerWindow
+        if let current = window, current.index != index {
+            decide(current.frames)
+            window = nil
+        }
+        var frames = window?.frames ?? []
+        // Only the best candidate so far keeps its ARFrame: the lowest blur score, a later frame winning when none has a score.
+        if measured.isCandidate {
+            let best = frames.last { $0.frame != nil }
+            if best == nil || (measured.blurScorePx ?? .infinity) <= (best!.blurScorePx ?? .infinity) {
+                best?.frame = nil
+                measured.frame = frame
+            }
+        }
+        frames.append(measured)
+        window = (index, frames)
+    }
+
+    // Saves the window's best candidate or logs the window's rejection, the first reason that applies; the saved frame, and a logged frame rejected for its blur or by the writer, mark the region map.
+    private func decide(_ frames: [ArkitWindowFrame]) {
+        guard let settings = recording, !frames.isEmpty else { return }
+        // A rejected window's logged frame when none can be saved: the lowest blur score, else the last.
+        let lowest = frames.filter { $0.blurScorePx != nil }.min { $0.blurScorePx! < $1.blurScorePx! } ?? frames.last!
+        guard frames.contains(where: \.normalTracking) else { return reject(lowest, .trackingLimited) }
+        guard let best = frames.first(where: { $0.frame != nil }), let frame = best.frame else { return reject(lowest, .noSceneDepth) }
+        best.frame = nil
+        guard let blur = best.blurScorePx, blur <= settings.blurLimitPx, let depth = depthSample(frame), let stats = stats(best) else {
+            mark(frame, saved: false)
+            return reject(best, .motionBlur)
+        }
+        let color = ColorSample(time: CMTime(seconds: frame.timestamp, preferredTimescale: 1_000_000_000), image: frame.capturedImage,
+                                intrinsics: frame.camera.intrinsics, exposureDuration: frame.camera.exposureDuration, pose: best.pose, rear: stats)
+        guard sink?.saved(color: color, depth: depth) == true else {
+            mark(frame, saved: false)
+            return reject(best, .writerBusy)
+        }
+        mark(frame, saved: true)
+    }
+
+    private func reject(_ logged: ArkitWindowFrame, _ reason: RejectionReason) {
+        sink?.rejected(Rejection(timestamp: logged.timestamp, reason: reason, blurScorePx: logged.blurScorePx, pose: logged.pose))
+    }
+
+    // Marks the voxels the frame observes through its high-confidence depth.
+    private func mark(_ frame: ARFrame, saved: Bool) {
+        guard let depth = frame.sceneDepth, let confidence = depth.confidenceMap else { return }
+        coverage.add(depth: depth.depthMap, confidence: confidence, depthIntrinsics: depthIntrinsics(frame, depth.depthMap), worldFromCamera: frame.camera.transform, saved: saved)
+    }
+
+    // A saved frame's measurements and the camera settings in force; nil when a measurement is missing.
+    private func stats(_ frame: ArkitWindowFrame) -> RearFrameStats? {
+        guard let blur = frame.blurScorePx, let omega = frame.rotationRateRadS, let v = frame.speedMS, let z = frame.medianDepthM else { return nil }
+        return RearFrameStats(iso: frame.iso, blurScorePx: blur, rotationRateRadS: omega, speedMS: v, medianDepthM: z, exposureCapS: exposure.activeCapS, torchOn: exposure.torchOn)
+    }
+
+    // A frame's tracking, pose, ISO and blur score: t * fx * (omega + v / Z), t its exposure duration, fx its color focal length, omega the magnitude of the motion sample nearest it, v its distance from the previous ARKit frame's position over the time between them, Z the median of its depth pixels with a reading.
+    private func measure(_ frame: ARFrame) -> ArkitWindowFrame {
+        let camera = frame.camera
+        let position = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
+        var speed: Double?
+        if let previous = previousPosition, frame.timestamp > previous.time {
+            speed = Double(simd_distance(position, previous.position)) / (frame.timestamp - previous.time)
+        }
+        previousPosition = (position, frame.timestamp)
+        let omega = motion(frame.timestamp).map { simd_length($0.rotationRate) }
+        let z = frame.sceneDepth.flatMap { Self.medianDepth($0.depthMap) }
+        var blur: Double?
+        if let omega, let speed, let z, z > 0 {
+            blur = camera.exposureDuration * Double(camera.intrinsics[0][0]) * (omega + speed / z)
+        }
+        let isoValues = frame.exifData[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber]
+        let normal: Bool
+        if case .normal = camera.trackingState { normal = true } else { normal = false }
+        return ArkitWindowFrame(timestamp: frame.timestamp, pose: Pose(trackingState: Self.describe(camera.trackingState), worldFromCamera: camera.transform),
+                                normalTracking: normal, hasDepth: frame.sceneDepth != nil, blurScorePx: blur, rotationRateRadS: omega, speedMS: speed,
+                                medianDepthM: z, iso: isoValues?.first?.doubleValue)
+    }
+
+    // The frame's depth as the recording writes it; nil when the frame has none.
+    private func depthSample(_ frame: ARFrame) -> DepthSample? {
+        guard let depth = frame.sceneDepth else { return nil }
         let map = depth.depthMap
-        let resolution = camera.imageResolution
-        sink?.captured(depth: DepthSample(
-            time: time,
-            map: map,
-            metres: map,
-            confidence: depth.confidenceMap,
-            // ARKit's intrinsics are in capturedImage pixels, measured from the center of the upper-left pixel; the depth map covers the same view at a lower resolution, its grid laid on the image as arkitDepthIntrinsics describes.
-            intrinsics: arkitDepthIntrinsics(camera.intrinsics, scaleX: Float(CVPixelBufferGetWidth(map)) / Float(resolution.width), scaleY: Float(CVPixelBufferGetHeight(map)) / Float(resolution.height)),
-            flags: nil,
-            calibration: nil))
+        return DepthSample(time: CMTime(seconds: frame.timestamp, preferredTimescale: 1_000_000_000), map: map, metres: map, confidence: depth.confidenceMap,
+                           intrinsics: depthIntrinsics(frame, map), flags: nil, calibration: nil)
+    }
+
+    // ARKit's intrinsics are in capturedImage pixels, measured from the center of the upper-left pixel; the depth map covers the same view at a lower resolution, its grid laid on the image as arkitDepthIntrinsics describes.
+    private func depthIntrinsics(_ frame: ARFrame, _ map: CVPixelBuffer) -> matrix_float3x3 {
+        let resolution = frame.camera.imageResolution
+        return arkitDepthIntrinsics(frame.camera.intrinsics, scaleX: Float(CVPixelBufferGetWidth(map)) / Float(resolution.width), scaleY: Float(CVPixelBufferGetHeight(map)) / Float(resolution.height))
+    }
+
+    // The median of a Float32 metres map's pixels with a reading (finite and > 0); nil when none has one.
+    private static func medianDepth(_ map: CVPixelBuffer) -> Double? {
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map), bytesPerRow = CVPixelBufferGetBytesPerRow(map)
+        guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+        var valid: [Float] = []
+        valid.reserveCapacity(width * height)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float32.self)
+            for x in 0..<width where row[x].isFinite && row[x] > 0 { valid.append(row[x]) }
+        }
+        guard !valid.isEmpty else { return nil }
+        return Double(quickselect(&valid, valid.count / 2))
+    }
+
+    // The k-th smallest value, rearranging the array in place.
+    private static func quickselect(_ values: inout [Float], _ k: Int) -> Float {
+        var low = 0, high = values.count - 1
+        while low < high {
+            let pivot = values[(low + high) / 2]
+            var i = low, j = high
+            while i <= j {
+                while values[i] < pivot { i += 1 }
+                while values[j] > pivot { j -= 1 }
+                if i <= j {
+                    values.swapAt(i, j)
+                    i += 1
+                    j -= 1
+                }
+            }
+            if k <= j { high = j } else if k >= i { low = i } else { return values[k] }
+        }
+        return values[k]
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
@@ -124,7 +299,7 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         let map = depth.depthMap
         let depthWidth = CVPixelBufferGetWidth(map), depthHeight = CVPixelBufferGetHeight(map)
         guard colorWidth * depthHeight == colorHeight * depthWidth else {
-            return .failure(RecorderError("ARKit color \(colorWidth)×\(colorHeight) and depth \(depthWidth)×\(depthHeight) differ in aspect ratio"))
+            return .failure(RecorderError("ARKit color \(colorWidth)x\(colorHeight) and depth \(depthWidth)x\(depthHeight) differ in aspect ratio"))
         }
         guard let confidence = depth.confidenceMap else { return .failure(RecorderError("ARKit scene depth came without confidence")) }
         precondition(CVPixelBufferGetWidth(confidence) == depthWidth && CVPixelBufferGetHeight(confidence) == depthHeight, "confidence map differs in size from the depth map")
@@ -136,44 +311,5 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
             frameRate: Double(StreamFormat.framesPerSecond),
             // ARCamera.intrinsics measure the principal point from the center of the upper-left pixel, as ARCamera.h says.
             principalPointOrigin: .upperLeftPixelCenter))
-    }
-
-    // Shows ARKit's captured images, turned upright for the portrait-only screen.
-    private final class SampleBufferView: UIView {
-        private let displayLayer = AVSampleBufferDisplayLayer()
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = .black
-            displayLayer.videoGravity = .resizeAspect
-            layer.addSublayer(displayLayer)
-        }
-
-        required init?(coder: NSCoder) { preconditionFailure("not used from a storyboard") }
-
-        // ponytail: a fixed 90° turns the rear camera's landscape images upright on a portrait-only screen; follow the interface orientation if the app ever rotates.
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            displayLayer.setAffineTransform(.identity)
-            displayLayer.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
-            displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            displayLayer.setAffineTransform(CGAffineTransform(rotationAngle: .pi / 2))
-            CATransaction.commit()
-        }
-
-        // Called on the capture queue.
-        func show(_ image: CVPixelBuffer, at time: CMTime) {
-            let renderer = displayLayer.sampleBufferRenderer
-            // The renderer fails when the app goes to the background and needs a flush to show images again.
-            if renderer.status == .failed { renderer.flush() }
-            // Both fail only on an image buffer CoreMedia cannot describe, which ARKit's captured images are not.
-            let sample = try! CMSampleBuffer(imageBuffer: image, formatDescription: CMVideoFormatDescription(imageBuffer: image),
-                                             sampleTiming: CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid))
-            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)! as NSArray
-            (attachments[0] as! NSMutableDictionary)[kCMSampleAttachmentKey_DisplayImmediately] = true
-            renderer.enqueue(sample)
-        }
     }
 }

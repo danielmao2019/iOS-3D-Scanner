@@ -10,6 +10,9 @@ struct ContentView: View {
                 Button { model.leaveScanner() } label: { Label("Configs", systemImage: "chevron.left") }
                     .disabled(model.isRecording || model.isStarting)
                 Spacer()
+                // The rear's settings change only while not recording.
+                Button { model.showsSettings = true } label: { Image(systemName: "gearshape") }
+                    .disabled(model.isRecording || model.isStarting)
                 if let selection = model.selection {
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(selection.user).font(.caption.bold())
@@ -43,6 +46,17 @@ struct ContentView: View {
             .aspectRatio(3.0 / 4.0, contentMode: .fit)
             .frame(maxHeight: 360)
             .clipped()
+            // While a rear recording's windows are being rejected: a red border and what to do.
+            .overlay {
+                if model.isRecording, let reason = model.rejecting {
+                    ZStack(alignment: .center) {
+                        Rectangle().strokeBorder(.red, lineWidth: 8)
+                        Text(reason.prompt).font(.title.bold()).padding(8)
+                            .background(.red).foregroundStyle(.white).clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
             .overlay(alignment: .topLeading) {
                 if model.isRecording {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -63,6 +77,14 @@ struct ContentView: View {
                 .padding(6)
             }
 
+            if model.camera == .rear {
+                Picker("Torch", selection: $model.torchMode) {
+                    ForEach(TorchMode.allCases) { Text("Torch \($0.label)").tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.isRecording || model.isStarting)
+            }
+            if let coverage = model.coverageSummary { Text(coverage).font(.headline) }
             Text(model.formatSummary).font(.caption)
             Text(String(format: "depth valid %.0f%% · median %.2f m", model.stats.depthValidFraction * 100, model.stats.depthMedianMeters))
                 .font(.caption2.monospacedDigit())
@@ -125,6 +147,12 @@ struct ContentView: View {
         .onAppear { model.startPreview() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.stopRecording(because: "the app went to the background") }
+        }
+        .sheet(isPresented: $model.showsSettings) {
+            SettingsView(settings: $model.settings) {
+                model.settings.save()
+                model.showsSettings = false
+            }
         }
         .alert("Name this recording", isPresented: $model.asksNameBeforeStart) {
             TextField("Name", text: $model.nameDraft)

@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import SwiftUI
 
@@ -202,6 +203,14 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var depthFrame: DepthFrame?
+    // The rear's settings, changed on the settings screen only while not recording, and its torch mode, chosen before Record.
+    @Published var settings = ScanSettings.load()
+    @Published var torchMode: TorchMode = .auto
+    @Published var showsSettings = false
+    // While a rear recording's windows are being rejected, the reason of the last one.
+    @Published var rejecting: RejectionReason?
+    // At Stop of a rear recording: the percent of observed voxels that are good.
+    @Published var coverageSummary: String?
     @Published var asksNameBeforeStart = false
     @Published var asksNameAfterStop = false
     @Published var nameDraft = ""
@@ -222,8 +231,8 @@ final class AppModel: ObservableObject {
     private static let cableQuietSeconds = 10.0
     // The name given when the recording started; nil when naming was deferred.
     private var userName: String?
-    // A stopped recording waiting for its name, with why it stopped when it was not the Stop button.
-    private var unnamed: (recording: Recording, stopNote: String?)?
+    // A stopped recording waiting for its name, with why it stopped when it was not the Stop button and the rear's region map counts.
+    private var unnamed: (recording: Recording, stopNote: String?, voxelCounts: VoxelCounts?)?
 
     init() {
         availableCameras = DepthCamera.allCases.filter(\.isAvailable)
@@ -235,6 +244,12 @@ final class AppModel: ObservableObject {
             self.depthFrame = frame
         }
         recorder.onInterruption = { [weak self] reason in self?.stopRecording(because: reason) }
+        // One vibration when a run of rejected windows begins, none again until a frame has been saved.
+        recorder.onRejecting = { [weak self] reason in
+            guard let self, self.isRecording else { return }
+            if reason != nil && self.rejecting == nil { AudioServicesPlaySystemSound(kSystemSoundID_Vibrate) }
+            self.rejecting = reason
+        }
         cable.onRequest = { [weak self] id, began in self?.cableRequest(for: id, began: began) }
         cable.onStored = { [weak self] info in
             self?.message = "\(info.name) is stored on the computer and has left this phone"
@@ -349,6 +364,7 @@ final class AppModel: ObservableObject {
 
     func recordTapped() {
         if isRecording { return stopRecording(because: nil) }
+        coverageSummary = nil
         nameDraft = ""
         asksNameBeforeStart = true
     }
@@ -360,7 +376,8 @@ final class AppModel: ObservableObject {
         isStarting = true
         // Uploading, each segment goes up as soon as the recording closes it; by wired transfer, a computer can take it over the cable as soon as it is closed; kept on the phone, it stays.
         let cable = self.cable
-        recorder.startRecording(user: selection.user, target: selection.target, onSegment: { segment in
+        rejecting = nil
+        recorder.startRecording(user: selection.user, target: selection.target, settings: settings, torchMode: torchMode, onSegment: { segment in
             switch selection.target {
             case .upload(let destination): DispatchQueue.main.async { Uploader.shared.uploadSegment(segment, to: destination) }
             case .wired(let path): cable.add(segment, path: path)
@@ -389,9 +406,13 @@ final class AppModel: ObservableObject {
         if let stopNote { message = stopNote }
         // Taken now: the next recording can start, with a name of its own, before this one is handed over.
         let userName = self.userName
-        recorder.stopRecording { recording in
-            if let userName { return self.finish(recording, userName: userName, stopNote: stopNote) }
-            self.unnamed = (recording, stopNote)
+        rejecting = nil
+        recorder.stopRecording { recording, voxelCounts in
+            self.coverageSummary = voxelCounts.map { counts in
+                counts.goodPercent.map { String(format: "Good voxels: %.0f%% of %d observed", $0, counts.good + counts.failed) } ?? "No voxel was observed"
+            }
+            if let userName { return self.finish(recording, userName: userName, stopNote: stopNote, voxelCounts: voxelCounts) }
+            self.unnamed = (recording, stopNote, voxelCounts)
             self.nameDraft = ""
             self.asksNameAfterStop = true
         }
@@ -399,9 +420,9 @@ final class AppModel: ObservableObject {
 
     // Finishes the stopped recording once the stop prompt is answered, by naming it or keeping its date and time as its name.
     func nameStopped(named: Bool) {
-        guard let (recording, stopNote) = unnamed else { return }
+        guard let (recording, stopNote, voxelCounts) = unnamed else { return }
         unnamed = nil
-        finish(recording, userName: named ? enteredName : nil, stopNote: stopNote)
+        finish(recording, userName: named ? enteredName : nil, stopNote: stopNote, voxelCounts: voxelCounts)
     }
 
     // The name in the prompt's text field; nil when it is blank.
@@ -410,9 +431,9 @@ final class AppModel: ObservableObject {
         return name.isEmpty ? nil : name
     }
 
-    private func finish(_ recording: Recording, userName: String?, stopNote: String?) {
+    private func finish(_ recording: Recording, userName: String?, stopNote: String?, voxelCounts: VoxelCounts?) {
         message = [stopNote, "Saving…"].compactMap { $0 }.joined(separator: ". ")
-        recording.finish(userName: userName) { result in
+        recording.finish(userName: userName, voxelCounts: voxelCounts) { result in
             DispatchQueue.main.async { self.finished(result, note: stopNote) }
         }
     }
