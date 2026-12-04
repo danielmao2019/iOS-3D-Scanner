@@ -41,10 +41,9 @@ $$
 $$
 - $t$: exposure duration of the frame (s)
 - $f_x$: focal length of the color frame (px)
-- $\omega$: rotation rate of the phone during the exposure (rad/s)
-- $v$: speed of the camera (m/s)
-- $Z$: median valid depth of the frame (m)
-
+- $\omega$: magnitude of the gyro rotation rate sample nearest the frame's timestamp (rad/s)
+- $v$: distance between this ARKit frame's camera position and the previous ARKit frame's, divided by the time between them (m/s)
+- $Z$: median of the frame's valid depth pixels (m)
 An offline tool computes the blur score per frame for existing recordings from their exposure, poses and depth.
 
 ### 1.1. Task Scope
