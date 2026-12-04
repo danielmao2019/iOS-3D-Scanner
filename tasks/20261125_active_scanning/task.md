@@ -1,6 +1,6 @@
 goal: implement active scanning
 
-## Guidelines
+## 1. Guidelines
 
 i need the following features:
 1. camera settings
@@ -40,3 +40,7 @@ $$
 - $Z$: median valid depth of the frame (m)
 
 An offline tool computes the blur score per frame for existing recordings from their exposure, poses and depth.
+
+### 1.1. Task Scope
+
+All of this applies to the rear (LiDAR) camera. The front camera is unchanged.
