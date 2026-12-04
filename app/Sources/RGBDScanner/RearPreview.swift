@@ -2,10 +2,12 @@ import ARKit
 import SceneKit
 import UIKit
 
-// The rear camera's live preview: ARKit's camera feed through an ARSCNView on the session ARKitSource runs and, while showsMesh, ARKit's scene mesh over it, each vertex coloured by its voxel's state on the region map: green good, red failed, grey unmarked. Every change to the scene is made on SceneKit's render thread; the colours are computed on a queue of their own and handed over.
+// The rear camera's live preview: ARKit's camera feed through an ARSCNView on the session ARKitSource runs and, while showsMesh, ARKit's scene mesh over it, each vertex coloured by its voxel's state on the region map: green good, red failed, grey unmarked. The preview keeps only the mesh ARKit added or updated in the last minute, so a long scan's mesh cannot outgrow the phone; a part scanned again comes back with ARKit's update. Every change to the scene is made on SceneKit's render thread; the colours are computed on a queue of their own and handed over.
 final class RearPreview: UIView, ARSCNViewDelegate {
     // How often the mesh's colours follow the region map: at most twice a second.
     private static let refreshInterval = 0.5
+    // How long the preview keeps a mesh anchor's mesh after ARKit last added or updated it, s.
+    private static let meshLifetime: TimeInterval = 60
     // The mesh's opacity over the camera feed.
     private static let opacity: CGFloat = 0.6
     // Constant lighting, so a vertex shows exactly its colour.
@@ -23,8 +25,9 @@ final class RearPreview: UIView, ARSCNViewDelegate {
     private let refreshQueue = DispatchQueue(label: "rear-preview.refresh", qos: .userInitiated)
     private var refreshTimer: Timer?
     private let lock = NSLock()
-    // Under lock: each mesh anchor's mesh, the snapshot new meshes are coloured from, whether the mesh shows, whether a recolouring is under way, and the recoloured geometries waiting for the render thread, each with the version it was made for.
+    // Under lock: each kept mesh anchor's mesh, the version the next mesh gets, the snapshot new meshes are coloured from, whether the mesh shows, whether a recolouring is under way, and the recoloured geometries waiting for the render thread, each with the version it was made for.
     private var meshes: [UUID: Mesh] = [:]
+    private var nextVersion = 0
     private var snapshot: CoverageSnapshot?
     private var meshShown = false
     private var refreshing = false
@@ -32,10 +35,11 @@ final class RearPreview: UIView, ARSCNViewDelegate {
     // Owned by the render thread: whether the nodes are shown as meshShown last said.
     private var nodesShown = false
 
-    // A mesh anchor's node, its geometry without colours, its vertices in the world frame and the colours it shows; version tells a recolouring its geometry was replaced meanwhile.
+    // A mesh anchor's node, its geometry without colours, its vertices in the world frame and the colours it shows; version, unique among all meshes ever made, tells a recolouring its geometry was replaced or dropped meanwhile; updated is when ARKit last added or updated it, on CACurrentMediaTime's clock.
     private struct Mesh {
         let node: SCNNode
         let version: Int
+        let updated: TimeInterval
         let vertices: SCNGeometrySource
         let faces: SCNGeometryElement
         let worldVertices: [SIMD3<Float>]
@@ -94,9 +98,15 @@ final class RearPreview: UIView, ARSCNViewDelegate {
         }
     }
 
-    // Before each frame: shows or hides the nodes as showsMesh says and puts in the recoloured geometries whose mesh has not changed since they were made.
+    // Before each frame: drops the meshes ARKit has not updated for meshLifetime, shows or hides the nodes as showsMesh says and puts in the recoloured geometries whose mesh has not changed since they were made.
     func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
-        let (shown, nodes, ready) = lock.withLock { () -> (Bool, [SCNNode], [(SCNNode, SCNGeometry)]) in
+        let oldest = CACurrentMediaTime() - Self.meshLifetime
+        let (shown, nodes, ready, dropped) = lock.withLock { () -> (Bool, [SCNNode], [(SCNNode, SCNGeometry)], [SCNNode]) in
+            let stale = meshes.filter { $0.value.updated < oldest }
+            for id in stale.keys {
+                meshes[id] = nil
+                pending[id] = nil
+            }
             var ready: [(SCNNode, SCNGeometry)] = []
             for (id, recoloured) in pending {
                 guard var mesh = meshes[id], mesh.version == recoloured.version else { continue }
@@ -105,8 +115,9 @@ final class RearPreview: UIView, ARSCNViewDelegate {
                 ready.append((mesh.node, recoloured.geometry))
             }
             pending.removeAll()
-            return (meshShown, nodesShown == meshShown ? [] : meshes.values.map(\.node), ready)
+            return (meshShown, nodesShown == meshShown ? [] : meshes.values.map(\.node), ready, stale.values.map(\.node))
         }
+        for node in dropped { node.geometry = nil }
         for (node, geometry) in ready { node.geometry = geometry }
         if shown != nodesShown {
             for node in nodes { node.isHidden = !shown }
@@ -144,9 +155,11 @@ final class RearPreview: UIView, ARSCNViewDelegate {
         }
         let colours = Self.colours(world, lock.withLock { snapshot })
         node.geometry = Self.geometry(vertices, element, colours)
+        // A node whose mesh was dropped missed the show and hide since.
+        node.isHidden = !nodesShown
         lock.withLock {
-            let version = (meshes[anchor.identifier]?.version ?? 0) + 1
-            meshes[anchor.identifier] = Mesh(node: node, version: version, vertices: vertices, faces: element, worldVertices: world, colours: colours)
+            nextVersion += 1
+            meshes[anchor.identifier] = Mesh(node: node, version: nextVersion, updated: CACurrentMediaTime(), vertices: vertices, faces: element, worldVertices: world, colours: colours)
         }
     }
 

@@ -66,6 +66,16 @@ final class OrientationTracker {
         lock.withLock { current }
     }
 
+    // How the phone was held at a past instant: the current upright rotation, with the gravity of the kept sample nearest the instant, or the current gravity when none is kept.
+    func snapshot(at time: TimeInterval) -> Orientation {
+        var orientation = snapshot()
+        if let sample = nearest(to: time) {
+            orientation.gravity = sample.gravity
+            orientation.gravityTime = sample.timestamp
+        }
+        return orientation
+    }
+
     // The kept sample nearest the time; nil before the first.
     func nearest(to time: TimeInterval) -> MotionSample? {
         lock.withLock { recent.min { abs($0.timestamp - time) < abs($1.timestamp - time) } }
@@ -204,7 +214,8 @@ final class Recorder: CaptureSink {
 
     func saved(color: ColorSample, depth: DepthSample) -> Bool {
         guard let active else { return false }
-        guard active.appendColor(color, orientation: orientation.snapshot()) else { return false }
+        // A window is decided after its frames, so the frame takes the gravity of its own instant.
+        guard active.appendColor(color, orientation: orientation.snapshot(at: CMTimeGetSeconds(color.time))) else { return false }
         stats.colorFrames += 1
         if stats.colorFrames % 5 == 0 { publishStats() }
         captured(depth: depth)
