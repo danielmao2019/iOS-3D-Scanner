@@ -18,15 +18,16 @@ i need the following features:
    4. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. The red border and the text "Slow down" or "Tracking lost" stay on screen while frames are being rejected.
    5. A rejected frame is not written (color, depth, confidence). It is logged with timestamp, reason (motion_blur, tracking_limited, writer_busy), blur score and pose.
 3. Region map
-   1. The mesh is always on during rear recording. Its colours refresh at most twice per second
-   2. A frame dropped as writer_busy counts as rejected: it gives the same signal and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
-   3. Coverage is stored in a world voxel grid with 10 cm voxels.
-   4. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
-   5. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by at least one frame, saved or rejected, but by fewer than 3 saved frames.
-   6. Frames rejected for tracking do not mark voxels.
-   7. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
-   8. every voxel seen only in rejected frames shows red.
-   9. At Stop: show the percent of observed voxels that are good.
+   1. The voxel grid starts empty at each Record.
+   2. The mesh is always on during rear recording. Its colours refresh at most twice per second
+   3. A frame dropped as writer_busy counts as rejected: it gives the same signal and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
+   4. Coverage is stored in a world voxel grid with 10 cm voxels.
+   5. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
+   6. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by at least one frame, saved or rejected, but by fewer than 3 saved frames.
+   7. Frames rejected for tracking do not mark voxels.
+   8. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
+   9. every voxel seen only in rejected frames shows red.
+   10. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
    1. the values of the camera settings used are saved in the scan metadata.
    2. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
