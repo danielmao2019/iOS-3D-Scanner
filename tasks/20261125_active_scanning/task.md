@@ -13,13 +13,14 @@ i need the following features:
    1. Saved frame rate stays 15 fps. ARKit keeps running at 60 fps. Resolution, depth and lossless storage are unchanged.
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score, with its own depth, confidence and pose.
    3. No saved frame has a blur score > 3.0 px or tracking other than normal.
-   4. Every rejected window causes vibration, and every voxel seen only in rejected frames shows red.
+   4. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. The red border and the text "Slow down" or "Tracking lost" stay on screen while frames are being rejected.
 3. Region map
    1. Coverage is stored in a world voxel grid with 10 cm voxels.
    2. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
    3. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
    4. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
-   5. At Stop: show the percent of observed voxels that are good.
+   5. every voxel seen only in rejected frames shows red.
+   6. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
    1. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
    2. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
