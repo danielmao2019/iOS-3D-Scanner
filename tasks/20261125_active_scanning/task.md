@@ -6,17 +6,18 @@ i need the following features:
 1. Saved frame rate stays 15 fps. ARKit keeps running at 60 fps. Resolution, depth and lossless storage are unchanged.
 2. Max exposure duration: 1/250 s. Auto-exposure stays on and ISO floats.
 3. Dark-room exposure ladder: 1/250 → 1/125 → 1/60 s. Step longer when ISO > 1600 for 1 s; step shorter when ISO < 640 for 1 s.
-4. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score, with its own depth, confidence and pose.
-5. Region map
+4. Torch: Auto or Off, chosen before Record, default Auto. In Auto it turns on by itself when exposure is at 1/60 s and ISO > 1600 for 1 s, and stays on until Stop. Torch state is saved per frame.
+5. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score, with its own depth, confidence and pose.
+6. Region map
    1. Coverage is stored in a world voxel grid with 10 cm voxels.
    2. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
    3. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
    4. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
    5. At Stop: show the percent of observed voxels that are good.
-6. Recorded data (additions)
+7. Recorded data (additions)
    1. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
    2. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
-7. blur score:
+8. blur score:
 $$
 \text{blur score (px)} = t \cdot f_x \cdot \left( \omega + \frac{v}{Z} \right)
 $$
@@ -25,4 +26,4 @@ $$
 - $\omega$: rotation rate of the phone during the exposure (rad/s)
 - $v$: speed of the camera (m/s)
 - $Z$: median valid depth of the frame (m)
-8. there should be some form of 
+1. there should be some form of 
