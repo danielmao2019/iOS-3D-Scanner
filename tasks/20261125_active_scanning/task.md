@@ -16,5 +16,13 @@ i need the following features:
 6. Recorded data (additions)
    1. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
    2. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
-7. there should be a detection of motion blur and reject those frames that are too much blurry.
+7. blur score:
+$$
+\text{blur score (px)} = t \cdot f_x \cdot \left( \omega + \frac{v}{Z} \right)
+$$
+- $t$: exposure duration of the frame (s)
+- $f_x$: focal length of the color frame (px)
+- $\omega$: rotation rate of the phone during the exposure (rad/s)
+- $v$: speed of the camera (m/s)
+- $Z$: median valid depth of the frame (m)
 8. there should be some form of 
