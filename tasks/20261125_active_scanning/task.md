@@ -10,7 +10,7 @@ i need the following features:
    4. Torch: Auto or Off, chosen before Record, default Auto. In Auto it turns on by itself when exposure is at 1/60 s and ISO > 1600 for 1 s, and stays on until Stop.
    5. Auto triggers only while recording.
    6. A change of exposure cap takes effect within 1 s of its trigger.
-   7. Every number in these specs is adjustable in a settings screen without rebuilding.
+   7. Adjustable in a settings screen without rebuilding: the three exposure caps, both ISO thresholds and their 1 s hold, the 3.0 px blur limit, the voxel size, the depth range, and the number of saved frames a good voxel needs. Nothing else is adjustable.
    8. changeable only when not recording.
    9. A "Restore defaults" button resets all of them to the values in these specs.
 2. frame selection:
