@@ -12,5 +12,6 @@ i need the following features:
    2. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
    3. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
    4. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
+   5. At Stop: show the percent of observed voxels that are good.
 6. there should be a detection of motion blur and reject those frames that are too much blurry.
 7. there should be some form of 
