@@ -18,12 +18,12 @@ i need the following features:
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score among those with normal tracking and a depth map, with its own depth, confidence and pose.
    3. Saved frames are no longer evenly spaced: consecutive saved frames are $\tfrac{1}{60}$ to $\tfrac{7}{60}$ s apart, and further apart across rejected windows. Each keeps its own timestamp, and tools must not assume $\tfrac{1}{15}$ s spacing.
    4. No saved frame has a blur score > 3.0 px or tracking other than normal.
-   5. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. The red border and the text "Slow down" or "Tracking lost" stay on screen while frames are being rejected.
+   5. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. A red border and a text stay on screen while frames are being rejected: "Slow down" for `motion_blur`, "Tracking lost" for `tracking_limited`, "Phone busy" for `writer_busy`.
    6. A rejected frame is not written (color, depth, confidence). It is logged with timestamp, reason (motion_blur, tracking_limited, writer_busy), blur score and pose.
 3. Region map
    1. The voxel grid starts empty at each Record.
    2. The mesh is always on during rear recording. Its colours refresh at most twice per second
-   3. A frame dropped as writer_busy counts as rejected: it gives the same signal and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
+   3. A frame dropped as `writer_busy` counts as rejected: it gives the signal in 2.4 and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
    4. Coverage is stored in a world voxel grid with 10 cm voxels.
    5. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
    6. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by at least one frame, saved or rejected, but by fewer than 3 saved frames.
