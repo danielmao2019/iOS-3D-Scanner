@@ -9,6 +9,8 @@ i need the following features:
    3. Focus: autofocus, as today. No switch.
    4. Torch: Auto or Off, chosen before Record, default Auto. In Auto it turns on by itself when exposure is at 1/60 s and ISO > 1600 for 1 s, and stays on until Stop. Torch state is saved per frame.
    5. A change of exposure cap takes effect within 1 s of its trigger.
+   6. Every number in these specs is adjustable in a settings screen without rebuilding.
+   7. A "Restore defaults" button resets all of them to the values in these specs.
 2. frame selection:
    1. Saved frame rate stays 15 fps. ARKit keeps running at 60 fps. Resolution, depth and lossless storage are unchanged.
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score, with its own depth, confidence and pose.
@@ -24,8 +26,9 @@ i need the following features:
    7. every voxel seen only in rejected frames shows red.
    8. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
-   1. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
-   2. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
+   1. the values of the camera settings used are saved in the scan metadata.
+   2. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
+   3. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
     blur score:
 $$
 \text{blur score (px)} = t \cdot f_x \cdot \left( \omega + \frac{v}{Z} \right)
