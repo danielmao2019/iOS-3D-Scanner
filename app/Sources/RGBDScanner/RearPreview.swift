@@ -2,13 +2,12 @@ import ARKit
 import SceneKit
 import UIKit
 
-// The rear camera's live preview: ARKit's camera feed through an ARSCNView on the session ARKitSource runs and, while showsMesh, ARKit's scene mesh over it, each vertex coloured by its voxel's state on the region map: green good, red failed, grey unmarked.
+// The rear camera's live preview: ARKit's camera feed through an ARSCNView on the session ARKitSource runs and, while showsMesh, ARKit's scene mesh over it, each vertex coloured by its voxel's state on the region map: green good, red failed, grey unmarked. Every change to the scene is made on SceneKit's render thread; the colours are computed on a queue of their own and handed over.
 final class RearPreview: UIView, ARSCNViewDelegate {
     // How often the mesh's colours follow the region map: at most twice a second.
     private static let refreshInterval = 0.5
     // The mesh's opacity over the camera feed.
     private static let opacity: CGFloat = 0.6
-    private static let colours: [VoxelState: [Float]] = [.good: [0, 0.85, 0], .failed: [0.95, 0, 0], .unmarked: [0.55, 0.55, 0.55]]
     // Constant lighting, so a vertex shows exactly its colour.
     private static let material: SCNMaterial = {
         let material = SCNMaterial()
@@ -20,34 +19,34 @@ final class RearPreview: UIView, ARSCNViewDelegate {
 
     private let sceneView = ARSCNView()
     private let coverage: Coverage
-    // Recolours the meshes off the main queue.
+    // Computes the meshes' colours off the main queue and the render thread.
     private let refreshQueue = DispatchQueue(label: "rear-preview.refresh", qos: .userInitiated)
     private var refreshTimer: Timer?
     private let lock = NSLock()
-    // Under lock: each mesh anchor's node and geometry, the snapshot the colours come from, whether the mesh shows and whether a recolouring is under way.
+    // Under lock: each mesh anchor's mesh, the snapshot new meshes are coloured from, whether the mesh shows, whether a recolouring is under way, and the recoloured geometries waiting for the render thread, each with the version it was made for.
     private var meshes: [UUID: Mesh] = [:]
     private var snapshot: CoverageSnapshot?
     private var meshShown = false
     private var refreshing = false
+    private var pending: [UUID: (version: Int, geometry: SCNGeometry, colours: [Float])] = [:]
+    // Owned by the render thread: whether the nodes are shown as meshShown last said.
+    private var nodesShown = false
 
-    // A mesh anchor's node, its geometry without colours and its vertices in the world frame; version tells a recolouring its geometry was replaced meanwhile.
+    // A mesh anchor's node, its geometry without colours, its vertices in the world frame and the colours it shows; version tells a recolouring its geometry was replaced meanwhile.
     private struct Mesh {
         let node: SCNNode
         let version: Int
         let vertices: SCNGeometrySource
         let faces: SCNGeometryElement
         let worldVertices: [SIMD3<Float>]
+        var colours: [Float]
     }
 
-    // Set on the main queue.
+    // Set on the main queue; the render thread shows or hides the nodes at its next frame.
     var showsMesh: Bool {
         get { lock.withLock { meshShown } }
         set {
-            let nodes = lock.withLock { () -> [SCNNode] in
-                meshShown = newValue
-                return meshes.values.map(\.node)
-            }
-            for node in nodes { node.isHidden = !newValue }
+            lock.withLock { meshShown = newValue }
             if newValue { refreshColours() }
         }
     }
@@ -78,6 +77,7 @@ final class RearPreview: UIView, ARSCNViewDelegate {
         guard let anchor = anchor as? ARMeshAnchor else { return nil }
         let node = SCNNode()
         node.opacity = Self.opacity
+        node.isHidden = !nodesShown
         update(node, with: anchor)
         return node
     }
@@ -88,7 +88,30 @@ final class RearPreview: UIView, ARSCNViewDelegate {
     }
 
     func renderer(_ renderer: SCNSceneRenderer, didRemove node: SCNNode, for anchor: ARAnchor) {
-        lock.withLock { meshes[anchor.identifier] = nil }
+        lock.withLock {
+            meshes[anchor.identifier] = nil
+            pending[anchor.identifier] = nil
+        }
+    }
+
+    // Before each frame: shows or hides the nodes as showsMesh says and puts in the recoloured geometries whose mesh has not changed since they were made.
+    func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+        let (shown, nodes, ready) = lock.withLock { () -> (Bool, [SCNNode], [(SCNNode, SCNGeometry)]) in
+            var ready: [(SCNNode, SCNGeometry)] = []
+            for (id, recoloured) in pending {
+                guard var mesh = meshes[id], mesh.version == recoloured.version else { continue }
+                mesh.colours = recoloured.colours
+                meshes[id] = mesh
+                ready.append((mesh.node, recoloured.geometry))
+            }
+            pending.removeAll()
+            return (meshShown, nodesShown == meshShown ? [] : meshes.values.map(\.node), ready)
+        }
+        for (node, geometry) in ready { node.geometry = geometry }
+        if shown != nodesShown {
+            for node in nodes { node.isHidden = !shown }
+            nodesShown = shown
+        }
     }
 
     // Gives the anchor's node its mesh as it now stands, coloured from the last snapshot.
@@ -119,16 +142,15 @@ final class RearPreview: UIView, ARSCNViewDelegate {
             SCNGeometrySource(data: Data(bytes), semantic: .vertex, vectorCount: source.count, usesFloatComponents: true,
                               componentsPerVector: 3, bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
         }
-        let (snapshot, shown) = lock.withLock { (self.snapshot, meshShown) }
-        node.geometry = Self.geometry(vertices, element, Self.colourSource(world, snapshot))
-        node.isHidden = !shown
+        let colours = Self.colours(world, lock.withLock { snapshot })
+        node.geometry = Self.geometry(vertices, element, colours)
         lock.withLock {
             let version = (meshes[anchor.identifier]?.version ?? 0) + 1
-            meshes[anchor.identifier] = Mesh(node: node, version: version, vertices: vertices, faces: element, worldVertices: world)
+            meshes[anchor.identifier] = Mesh(node: node, version: version, vertices: vertices, faces: element, worldVertices: world, colours: colours)
         }
     }
 
-    // Recolours every mesh from the region map as it now stands, unless the mesh is hidden or the last recolouring is still under way.
+    // Recolours, from the region map as it now stands, every mesh whose colours changed, unless the mesh is hidden or the last recolouring is still under way.
     private func refreshColours() {
         let begins = lock.withLock { () -> Bool in
             guard meshShown && !refreshing else { return false }
@@ -142,31 +164,40 @@ final class RearPreview: UIView, ARSCNViewDelegate {
                 self.snapshot = snapshot
                 return Array(meshes)
             }
+            var recoloured: [UUID: (version: Int, geometry: SCNGeometry, colours: [Float])] = [:]
             for (id, mesh) in entries {
-                let geometry = Self.geometry(mesh.vertices, mesh.faces, Self.colourSource(mesh.worldVertices, snapshot))
-                lock.withLock {
-                    // A mesh updated meanwhile already has geometry of its own.
-                    if meshes[id]?.version == mesh.version { mesh.node.geometry = geometry }
-                }
+                let colours = Self.colours(mesh.worldVertices, snapshot)
+                guard colours != mesh.colours else { continue }
+                recoloured[id] = (mesh.version, Self.geometry(mesh.vertices, mesh.faces, colours), colours)
             }
-            lock.withLock { refreshing = false }
+            lock.withLock {
+                pending.merge(recoloured) { _, new in new }
+                refreshing = false
+            }
         }
     }
 
-    private static func geometry(_ vertices: SCNGeometrySource, _ faces: SCNGeometryElement, _ colours: SCNGeometrySource) -> SCNGeometry {
-        let geometry = SCNGeometry(sources: [vertices, colours], elements: [faces])
+    private static func geometry(_ vertices: SCNGeometrySource, _ faces: SCNGeometryElement, _ colours: [Float]) -> SCNGeometry {
+        let source = colours.withUnsafeBytes { bytes in
+            SCNGeometrySource(data: Data(bytes), semantic: .color, vectorCount: colours.count / 3, usesFloatComponents: true,
+                              componentsPerVector: 3, bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
+        }
+        let geometry = SCNGeometry(sources: [vertices, source], elements: [faces])
         geometry.materials = [material]
         return geometry
     }
 
     // Each vertex's colour, RGB floats, from its voxel's state; grey for every vertex before the first snapshot.
-    private static func colourSource(_ world: [SIMD3<Float>], _ snapshot: CoverageSnapshot?) -> SCNGeometrySource {
+    private static func colours(_ world: [SIMD3<Float>], _ snapshot: CoverageSnapshot?) -> [Float] {
         var rgb = [Float]()
         rgb.reserveCapacity(world.count * 3)
-        for point in world { rgb.append(contentsOf: colours[snapshot?.state(at: point) ?? .unmarked]!) }
-        return rgb.withUnsafeBytes { bytes in
-            SCNGeometrySource(data: Data(bytes), semantic: .color, vectorCount: world.count, usesFloatComponents: true,
-                              componentsPerVector: 3, bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
+        for point in world {
+            switch snapshot?.state(at: point) ?? .unmarked {
+            case .good: rgb.append(contentsOf: [0, 0.85, 0])
+            case .failed: rgb.append(contentsOf: [0.95, 0, 0])
+            case .unmarked: rgb.append(contentsOf: [0.55, 0.55, 0.55])
+            }
         }
+        return rgb
     }
 }
