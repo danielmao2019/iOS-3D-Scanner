@@ -23,7 +23,7 @@ i need the following features:
 3. Region map
    1. The voxel grid starts empty at each Record.
    2. The mesh is always on during rear recording. Its colours refresh at most twice per second
-   3. A frame dropped as `writer_busy` counts as rejected: it gives the signal in 2.5 and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
+   3. A frame dropped as `writer_busy` counts as rejected: it gives the signal in 2.5, and it marks voxels as observed but does not count toward their 3 saved frames, so load from the mesh cannot leave a silent hole.
    4. Coverage is stored in a world voxel grid with 10 cm voxels.
    5. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
    6. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by at least one saved or logged rejected frame, but by fewer than 3 saved frames. Frames rejected as `tracking_limited` or `no_scene_depth` do not mark voxels.
