@@ -15,12 +15,13 @@ i need the following features:
    3. No saved frame has a blur score > 3.0 px or tracking other than normal.
    4. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. The red border and the text "Slow down" or "Tracking lost" stay on screen while frames are being rejected.
 3. Region map
-   1. Coverage is stored in a world voxel grid with 10 cm voxels.
-   2. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
-   3. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
-   4. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
-   5. every voxel seen only in rejected frames shows red.
-   6. At Stop: show the percent of observed voxels that are good.
+   1. The mesh is always on during rear recording. Its colours refresh at most twice per second
+   2. Coverage is stored in a world voxel grid with 10 cm voxels.
+   3. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
+   4. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
+   5. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
+   6. every voxel seen only in rejected frames shows red.
+   7. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
    1. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
    2. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
