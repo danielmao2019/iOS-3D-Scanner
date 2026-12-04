@@ -7,7 +7,7 @@ i need the following features:
    1. Max exposure duration: 1/250 s. Auto-exposure stays on and ISO floats.
    2. Dark-room exposure ladder: 1/250 → 1/125 → 1/60 s. Step longer when ISO > 1600 for 1 s; step shorter when ISO < 640 for 1 s.
    3. Focus: autofocus, as today. No switch.
-   4. Torch: Auto or Off, chosen before Record, default Auto. In Auto it turns on by itself when exposure is at 1/60 s and ISO > 1600 for 1 s, and stays on until Stop. Torch state is saved per frame.
+   4. Torch: Auto or Off, chosen before Record, default Auto. In Auto it turns on by itself when exposure is at 1/60 s and ISO > 1600 for 1 s, and stays on until Stop.
    5. Auto triggers only while recording.
    6. A change of exposure cap takes effect within 1 s of its trigger.
    7. Every number in these specs is adjustable in a settings screen without rebuilding.
@@ -33,7 +33,7 @@ i need the following features:
    10. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
    1. all settings the values of the camera settings used are saved in the scan metadata.
-   2. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
+   2. Per saved frame: ISO, blur score, rotation rate $\omega$, speed $v$, median depth $Z$, active exposure cap, torch state.
    3. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
     blur score:
 $$
