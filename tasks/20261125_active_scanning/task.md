@@ -16,6 +16,7 @@ i need the following features:
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score, with its own depth, confidence and pose.
    3. No saved frame has a blur score > 3.0 px or tracking other than normal.
    4. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. The red border and the text "Slow down" or "Tracking lost" stay on screen while frames are being rejected.
+   5. A rejected frame is not written (color, depth, confidence). It is logged with timestamp, reason (motion_blur, tracking_limited, writer_busy), blur score and pose.
 3. Region map
    1. The mesh is always on during rear recording. Its colours refresh at most twice per second
    2. A frame dropped as writer_busy counts as rejected: it gives the same signal and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
