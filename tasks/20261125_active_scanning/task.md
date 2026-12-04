@@ -17,9 +17,9 @@ i need the following features:
    1. Saved frame rate stays 15 fps. ARKit keeps running at 60 fps. Resolution, depth and lossless storage are unchanged.
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score among those with normal tracking and a depth map, with its own depth, confidence and pose.
    3. Saved frames are no longer evenly spaced: consecutive saved frames are $\tfrac{1}{60}$ to $\tfrac{7}{60}$ s apart, and further apart across rejected windows. Each keeps its own timestamp, and tools must not assume $\tfrac{1}{15}$ s spacing.
-   4. No saved frame has a blur score > 3.0 px or tracking other than normal.
-   5. On rejection, within 0.1 s: one vibration when a run of rejected frames begins, and none again until at least one frame has been saved. A red border and a text stay on screen while frames are being rejected: "Slow down" for `motion_blur`, "Tracking lost" for `tracking_limited`, "Phone busy" for `writer_busy`.
-   6. A rejected frame is not written (color, depth, confidence). It is logged with timestamp, reason (motion_blur, tracking_limited, writer_busy), blur score and pose.
+   4. A window is rejected when none of its 4 frames has normal tracking, a depth map and a blur score ≤ 3.0 px, or when its chosen frame is dropped as `writer_busy`. Nothing of a rejected window is written (color, depth, confidence), so no saved frame has a blur score > 3.0 px or tracking other than normal.
+   5. On rejection, within 0.1 s: one vibration when a run of rejected windows begins, and none again until at least one frame has been saved. A red border and a text stay on screen while windows are being rejected: "Slow down" for `motion_blur`, "Tracking lost" for `tracking_limited`, "No depth" for `no_scene_depth`, "Phone busy" for `writer_busy`.
+   6. One rejection is logged per rejected window: its best frame (lowest blur score, else the last of the 4), with timestamp, reason, blur score (null when it cannot be computed) and pose. The reason is the first that applies: `tracking_limited` when no frame has normal tracking, `no_scene_depth` when none has a depth map, `motion_blur` when the best blur score is > 3.0 px, `writer_busy` when the chosen frame is dropped.
 3. Region map
    1. The voxel grid starts empty at each Record.
    2. The mesh is always on during rear recording. Its colours refresh at most twice per second
