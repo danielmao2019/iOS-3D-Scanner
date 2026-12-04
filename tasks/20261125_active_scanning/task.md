@@ -8,9 +8,10 @@ i need the following features:
    2. Dark-room exposure ladder: 1/250 → 1/125 → 1/60 s. Step longer when ISO > 1600 for 1 s; step shorter when ISO < 640 for 1 s.
    3. Focus: autofocus, as today. No switch.
    4. Torch: Auto or Off, chosen before Record, default Auto. In Auto it turns on by itself when exposure is at 1/60 s and ISO > 1600 for 1 s, and stays on until Stop. Torch state is saved per frame.
-   5. A change of exposure cap takes effect within 1 s of its trigger.
-   6. Every number in these specs is adjustable in a settings screen without rebuilding.
-   7. A "Restore defaults" button resets all of them to the values in these specs.
+   5. Auto triggers only while recording.
+   6. A change of exposure cap takes effect within 1 s of its trigger.
+   7. Every number in these specs is adjustable in a settings screen without rebuilding.
+   8. A "Restore defaults" button resets all of them to the values in these specs.
 2. frame selection:
    1. Saved frame rate stays 15 fps. ARKit keeps running at 60 fps. Resolution, depth and lossless storage are unchanged.
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score among those with normal tracking and a depth map, with its own depth, confidence and pose.
