@@ -14,15 +14,19 @@ final class ArkitWindowFrame {
     let speedMS: Double?
     let medianDepthM: Double?
     let iso: Double?
+    // The exposure cap and torch state in force when the frame arrived, before the frame's own ISO could step them.
+    let exposureCapS: Double
+    let torchOn: Bool
     // The frame itself, kept only while it is its window's best candidate to save, so at most one ARFrame is held.
     var frame: ARFrame?
 
-    init(timestamp: TimeInterval, pose: Pose, normalTracking: Bool, hasDepth: Bool, blurScorePx: Double?, rotationRateRadS: Double?, speedMS: Double?, medianDepthM: Double?, iso: Double?) {
+    init(timestamp: TimeInterval, pose: Pose, normalTracking: Bool, hasDepth: Bool, blurScorePx: Double?, rotationRateRadS: Double?, speedMS: Double?, medianDepthM: Double?, iso: Double?, exposureCapS: Double, torchOn: Bool) {
         (self.timestamp, self.pose, self.normalTracking, self.hasDepth) = (timestamp, pose, normalTracking, hasDepth)
         (self.blurScorePx, self.rotationRateRadS, self.speedMS, self.medianDepthM, self.iso) = (blurScorePx, rotationRateRadS, speedMS, medianDepthM, iso)
+        (self.exposureCapS, self.torchOn) = (exposureCapS, torchOn)
     }
 
-    // Whether it can be saved: normal tracking and a depth map.
+    // Whether it can be saved: normal tracking and a depth map with a reading.
     var isCandidate: Bool { normalTracking && hasDepth }
 }
 
@@ -73,6 +77,7 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         self.queue = queue
         self.motion = motion
         framesPerWindow = videoFormat.framesPerSecond / StreamFormat.framesPerSecond
+        precondition(framesPerWindow == 4, "ARKit runs at \(videoFormat.framesPerSecond) fps, not the 60 fps whose 4 frames make a window")
         exposure = ExposureController(device: device)
         display = RearPreview(session: session, coverage: coverage)
         super.init()
@@ -193,10 +198,10 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
     // A saved frame's measurements and the camera settings in force; nil when a measurement is missing.
     private func stats(_ frame: ArkitWindowFrame) -> RearFrameStats? {
         guard let blur = frame.blurScorePx, let omega = frame.rotationRateRadS, let v = frame.speedMS, let z = frame.medianDepthM else { return nil }
-        return RearFrameStats(iso: frame.iso, blurScorePx: blur, rotationRateRadS: omega, speedMS: v, medianDepthM: z, exposureCapS: exposure.activeCapS, torchOn: exposure.torchOn)
+        return RearFrameStats(iso: frame.iso, blurScorePx: blur, rotationRateRadS: omega, speedMS: v, medianDepthM: z, exposureCapS: frame.exposureCapS, torchOn: frame.torchOn)
     }
 
-    // A frame's tracking, pose, ISO and blur score: t * fx * (omega + v / Z), t its exposure duration, fx its color focal length, omega the magnitude of the motion sample nearest it, v its distance from the previous ARKit frame's position over the time between them, Z the median of its depth pixels with a reading.
+    // A frame's tracking, pose, ISO, the camera settings in force and its blur score: t * fx * (omega + v / Z), t its exposure duration, fx its color focal length, omega the magnitude of the motion sample nearest it, v its distance from the previous ARKit frame's position over the time between them, Z the median of its depth pixels with a reading.
     private func measure(_ frame: ARFrame) -> ArkitWindowFrame {
         let camera = frame.camera
         let position = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
@@ -215,8 +220,8 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         let normal: Bool
         if case .normal = camera.trackingState { normal = true } else { normal = false }
         return ArkitWindowFrame(timestamp: frame.timestamp, pose: Pose(trackingState: Self.describe(camera.trackingState), worldFromCamera: camera.transform),
-                                normalTracking: normal, hasDepth: frame.sceneDepth != nil, blurScorePx: blur, rotationRateRadS: omega, speedMS: speed,
-                                medianDepthM: z, iso: isoValues?.first?.doubleValue)
+                                normalTracking: normal, hasDepth: z != nil, blurScorePx: blur, rotationRateRadS: omega, speedMS: speed,
+                                medianDepthM: z, iso: isoValues?.first?.doubleValue, exposureCapS: exposure.activeCapS, torchOn: exposure.torchOn)
     }
 
     // The frame's depth as the recording writes it; nil when the frame has none.

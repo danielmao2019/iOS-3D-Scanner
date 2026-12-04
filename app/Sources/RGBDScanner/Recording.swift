@@ -539,9 +539,10 @@ final class Recording {
         let depth: [DepthLine] = try lines(file(depthLinesName))
         let depthDropped: [DroppedFrame] = try lines(file(depthDroppedName))
         let front = start.camera == .front
-        // The rear's; a front work directory has neither file, nor does a rear one an app before 1.7.0 left.
-        let rejected: [RejectedLine] = try front ? [] : linesIfPresent(file(rejectedLinesName))
-        let motion: [MotionLine] = try front ? [] : linesIfPresent(file(motionLinesName))
+        // A rear recording that selected its frames, which a rear work directory an app before 1.7.0 left did not: that one is finished in format 1.6.0, without what frame selection adds.
+        let selected = !front && start.settings != nil
+        let rejected: [RejectedLine] = try selected ? linesIfPresent(file(rejectedLinesName)) : []
+        let motion: [MotionLine] = try selected ? linesIfPresent(file(motionLinesName)) : []
         guard !color.isEmpty, !depth.isEmpty else { return nil }
         // colorDistortions walks both streams in time order.
         for (name, times) in [(colorLinesName, color.map(\.frame.timestamp)), (depthLinesName, depth.map(\.frame.timestamp))] {
@@ -604,7 +605,7 @@ final class Recording {
         let id = id(start.startTimeUtc, start.camera, userName)
         // An unnamed recording is named by its start date and time and its camera.
         let name = userName ?? "\(formatted(start.startTimeUtc, "yyyy-MM-dd HH:mm:ss")) \(start.camera == .front ? "Front" : "Rear")"
-        let times = color.map(\.frame.timestamp) + colorDropped.map(\.timestamp) + depth.map(\.frame.timestamp) + depthDropped.map(\.timestamp)
+        let times = color.map(\.frame.timestamp) + colorDropped.map(\.timestamp) + depth.map(\.frame.timestamp) + depthDropped.map(\.timestamp) + rejected.map(\.timestamp)
         let duration = times.max()! - times.min()!
         let joinedSize = { (segments: [SegmentLine]) in segments.reduce(0) { $0 + $1.size } }
         // ARKit registers scene depth to the captured image.
@@ -617,17 +618,17 @@ final class Recording {
         } } ?? color.map(\.intrinsics)
         let members = try [
             json("scan_metadata.json", ScanMetadata(
-                formatVersion: "1.7.0", scanId: id, name: name, startTimeUtc: start.startTimeUtc, durationS: duration, phoneModel: start.phoneModel,
+                formatVersion: front || selected ? "1.7.0" : "1.6.0", scanId: id, name: name, startTimeUtc: start.startTimeUtc, durationS: duration, phoneModel: start.phoneModel,
                 phoneId: Nullable(start.phoneId), iosVersion: start.iosVersion, camera: start.camera, frameRate: format.frameRate, recovered: recovered, author: Nullable(start.user),
                 settings: start.settings, torchMode: start.torchMode,
-                frameCounts: front ? nil : FrameCounts(saved: color.count, rejected: Dictionary(uniqueKeysWithValues: [RejectionReason.motionBlur, .trackingLimited, .noSceneDepth, .writerBusy].map { reason in (reason.rawValue, rejected.filter { $0.reason == reason }.count) })),
-                voxelCounts: front ? nil : Nullable(voxelCounts))),
+                frameCounts: !selected ? nil : FrameCounts(saved: color.count, rejected: Dictionary(uniqueKeysWithValues: [RejectionReason.motionBlur, .trackingLimited, .noSceneDepth, .writerBusy].map { reason in (reason.rawValue, rejected.filter { $0.reason == reason }.count) })),
+                voxelCounts: !selected ? nil : Nullable(voxelCounts))),
         ] + members(colorSegments) + [
             json("color_frames_metadata.json", ColorFramesMetadata(
                 file: colorFramesName, size: joinedSize(colorSegments), encoding: FrameCodec.color(width: format.colorWidth, height: format.colorHeight).name, width: format.colorWidth, height: format.colorHeight,
                 pixelFormat: fourCC(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange), ycbcrMatrix: format.colorYCbCrMatrix, frameCount: color.count,
                 frames: color.map(\.frame), dropped: colorDropped.sorted { $0.timestamp < $1.timestamp },
-                rejected: front ? nil : rejected.map { RejectedWindow(timestamp: $0.timestamp, reason: $0.reason, blurScorePx: $0.blurScorePx) })),
+                rejected: !selected ? nil : rejected.map { RejectedWindow(timestamp: $0.timestamp, reason: $0.reason, blurScorePx: $0.blurScorePx) })),
         ] + members(depthSegments) + [
             json("depth_frames_metadata.json", DepthFramesMetadata(
                 file: depthFramesName, size: joinedSize(depthSegments), encoding: FrameCodec.map.name, width: format.depthWidth, height: format.depthHeight,
@@ -643,8 +644,8 @@ final class Recording {
                 frames: depth.map(\.intrinsics), distortions: front ? distortions(depth.map(\.distortion)) : nil)),
             json("extrinsics.json", ExtrinsicsFile(
                 depthToColor: ranges(depthToColor).map { DepthToColor(matrix: $0.value, depthFrameRanges: $0.ranges) },
-                cameraPoses: front ? nil : poses, rejectedPoses: front ? nil : rejected.map(\.pose))),
-        ] + (front ? [] : [
+                cameraPoses: front ? nil : poses, rejectedPoses: !selected ? nil : rejected.map(\.pose))),
+        ] + (!selected ? [] : [
             json("imu.json", MotionFile(frequencyHz: 100, samples: motion.sorted { $0.timestamp < $1.timestamp })),
         ])
         return RecordingInfo(id: id, name: name, namedByUser: userName != nil, startTime: start.startTimeUtc, durationSeconds: duration, camera: start.camera, uploadId: uploadId, user: start.user, target: start.target, members: members, uploaded: false)

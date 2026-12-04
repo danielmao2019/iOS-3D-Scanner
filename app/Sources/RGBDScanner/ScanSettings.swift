@@ -56,87 +56,114 @@ struct ScanSettings: Codable, Equatable {
         UserDefaults.standard.set(data, forKey: Self.key)
     }
 
-    // Why these settings cannot be used; nil when they can.
+    // Why these settings cannot be used; nil when they can. Each value is bounded so a typo cannot reach a recording: caps 1/8000 to 1/2 s, ISO 1 to 100000, hold 0.1 to 10 s, blur 0.01 to 100 px, voxel 1 cm to 1 m, depth 0.05 to 10 m, 1 to 1000 saved frames.
     var problem: String? {
         if exposureCapsS.count != 3 { return "There must be three exposure caps." }
-        if exposureCapsS.contains(where: { !($0 > 0) }) { return "Every exposure cap must be longer than 0 s." }
+        if exposureCapsS.contains(where: { !(1.0 / 8000 ... 0.5).contains($0) }) { return "Every exposure cap must be between 1/8000 and 1/2 s." }
         if !zip(exposureCapsS, exposureCapsS.dropFirst()).allSatisfy({ $0 < $1 }) { return "Exposure caps must get longer from first to last." }
-        if !(isoStepShorterBelow > 0 && isoStepLongerAbove > 0) { return "Both ISO thresholds must be above 0." }
+        if !((1 ... 100_000).contains(isoStepShorterBelow) && (1 ... 100_000).contains(isoStepLongerAbove)) { return "Both ISO thresholds must be between 1 and 100000." }
         if !(isoStepShorterBelow < isoStepLongerAbove) { return "The step-shorter ISO must be below the step-longer ISO." }
-        if !(isoHoldS > 0) { return "The ISO hold must be longer than 0 s." }
-        if !(blurLimitPx > 0) { return "The blur limit must be above 0 px." }
-        if !(voxelSizeM > 0) { return "The voxel size must be above 0 m." }
-        if !(minDepthM > 0 && minDepthM < maxDepthM) { return "The depth range must start above 0 m and end past its start." }
-        if goodVoxelSavedFrames < 1 { return "A good voxel needs at least 1 saved frame." }
+        if !(0.1 ... 10).contains(isoHoldS) { return "The ISO hold must be between 0.1 and 10 s." }
+        if !(0.01 ... 100).contains(blurLimitPx) { return "The blur limit must be between 0.01 and 100 px." }
+        if !(0.01 ... 1).contains(voxelSizeM) { return "The voxel size must be between 0.01 and 1 m." }
+        if !((0.05 ... 10).contains(minDepthM) && (0.05 ... 10).contains(maxDepthM) && minDepthM < maxDepthM) { return "The depth range must lie within 0.05 to 10 m and end past its start." }
+        if !(1 ... 1000).contains(goodVoxelSavedFrames) { return "A good voxel needs 1 to 1000 saved frames." }
         return nil
     }
 }
 
-// The settings screen: every adjustable value, a Restore defaults button, and Done, which the caller saves on.
+// The settings screen: every adjustable value as typed text, read as it is typed, Restore defaults, Cancel, which keeps the settings as they were, and Done, which hands the values to onSave once they are valid.
 struct SettingsView: View {
-    @Binding var settings: ScanSettings
-    let onDone: () -> Void
+    let onSave: (ScanSettings) -> Void
+    let onCancel: () -> Void
+    @State private var draft: Draft
+
+    init(settings: ScanSettings, onSave: @escaping (ScanSettings) -> Void, onCancel: @escaping () -> Void) {
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _draft = State(initialValue: Draft(settings))
+    }
+
+    // The fields' text; exposure caps as N in 1/N s.
+    private struct Draft {
+        var capDenominators: [String]
+        var isoStepLongerAbove: String
+        var isoStepShorterBelow: String
+        var isoHoldS: String
+        var blurLimitPx: String
+        var voxelSizeM: String
+        var minDepthM: String
+        var maxDepthM: String
+        var goodVoxelSavedFrames: String
+
+        init(_ settings: ScanSettings) {
+            let text = { (value: Double) in String(format: "%g", value) }
+            capDenominators = settings.exposureCapsS.map { String(Int((1 / $0).rounded())) }
+            isoStepLongerAbove = text(settings.isoStepLongerAbove)
+            isoStepShorterBelow = text(settings.isoStepShorterBelow)
+            isoHoldS = text(settings.isoHoldS)
+            blurLimitPx = text(settings.blurLimitPx)
+            voxelSizeM = text(settings.voxelSizeM)
+            minDepthM = text(settings.minDepthM)
+            maxDepthM = text(settings.maxDepthM)
+            goodVoxelSavedFrames = String(settings.goodVoxelSavedFrames)
+        }
+
+        // The settings the text reads as; nil when a field is not a number.
+        var settings: ScanSettings? {
+            let number = { (text: String) in Double(text.trimmingCharacters(in: .whitespaces)) }
+            let denominators = capDenominators.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard denominators.count == 3, denominators.allSatisfy({ $0 > 0 }),
+                  let longer = number(isoStepLongerAbove), let shorter = number(isoStepShorterBelow), let hold = number(isoHoldS),
+                  let blur = number(blurLimitPx), let voxel = number(voxelSizeM), let minDepth = number(minDepthM), let maxDepth = number(maxDepthM),
+                  let frames = Int(goodVoxelSavedFrames.trimmingCharacters(in: .whitespaces)) else { return nil }
+            return ScanSettings(exposureCapsS: denominators.map { 1.0 / Double($0) }, isoStepLongerAbove: longer, isoStepShorterBelow: shorter, isoHoldS: hold,
+                                blurLimitPx: blur, voxelSizeM: voxel, minDepthM: minDepth, maxDepthM: maxDepth, goodVoxelSavedFrames: frames)
+        }
+
+        var problem: String? { settings.map { $0.problem } ?? "Every field must be a number." }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Exposure") {
                     ForEach(0..<3, id: \.self) { index in
-                        LabeledContent("Cap \(index + 1)") {
-                            HStack(spacing: 2) {
-                                Text("1/")
-                                TextField("N", value: denominator(index), format: .number).keyboardType(.numberPad).multilineTextAlignment(.trailing)
-                                Text("s")
-                            }
-                        }
+                        field("Cap \(index + 1) (1/N s)", $draft.capDenominators[index], .numberPad)
                     }
-                    LabeledContent("Step longer above ISO") {
-                        TextField("ISO", value: $settings.isoStepLongerAbove, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
-                    LabeledContent("Step shorter below ISO") {
-                        TextField("ISO", value: $settings.isoStepShorterBelow, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
-                    LabeledContent("Hold (s)") {
-                        TextField("s", value: $settings.isoHoldS, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
+                    field("Step longer above ISO", $draft.isoStepLongerAbove, .numberPad)
+                    field("Step shorter below ISO", $draft.isoStepShorterBelow, .numberPad)
+                    field("Hold (s)", $draft.isoHoldS, .decimalPad)
                 }
                 Section("Frame selection") {
-                    LabeledContent("Blur limit (px)") {
-                        TextField("px", value: $settings.blurLimitPx, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
+                    field("Blur limit (px)", $draft.blurLimitPx, .decimalPad)
                 }
                 Section("Region map") {
-                    LabeledContent("Voxel size (m)") {
-                        TextField("m", value: $settings.voxelSizeM, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
-                    LabeledContent("Min depth (m)") {
-                        TextField("m", value: $settings.minDepthM, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
-                    LabeledContent("Max depth (m)") {
-                        TextField("m", value: $settings.maxDepthM, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                    }
-                    LabeledContent("Saved frames for good") {
-                        TextField("frames", value: $settings.goodVoxelSavedFrames, format: .number).keyboardType(.numberPad).multilineTextAlignment(.trailing)
-                    }
+                    field("Voxel size (m)", $draft.voxelSizeM, .decimalPad)
+                    field("Min depth (m)", $draft.minDepthM, .decimalPad)
+                    field("Max depth (m)", $draft.maxDepthM, .decimalPad)
+                    field("Saved frames for good", $draft.goodVoxelSavedFrames, .numberPad)
                 }
                 Section {
-                    if let problem = settings.problem { Text(problem).foregroundStyle(.red) }
-                    Button("Restore defaults") { settings = .defaults }
+                    if let problem = draft.problem { Text(problem).foregroundStyle(.red) }
+                    Button("Restore defaults") { draft = Draft(.defaults) }
                 }
             }
             .navigationTitle("Settings")
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onDone).disabled(settings.problem != nil)
+                    Button("Done") { if let settings = draft.settings, settings.problem == nil { onSave(settings) } }
+                        .disabled(draft.problem != nil)
                 }
             }
         }
+        .interactiveDismissDisabled()
     }
 
-    // Exposure cap index edited as N in 1/N s; N is rounded from the stored seconds, and a non-positive N stores 0, which problem reports.
-    private func denominator(_ index: Int) -> Binding<Int> {
-        Binding(
-            get: { settings.exposureCapsS[index] > 0 ? Int((1 / settings.exposureCapsS[index]).rounded()) : 0 },
-            set: { settings.exposureCapsS[index] = $0 > 0 ? 1.0 / Double($0) : 0 })
+    private func field(_ label: String, _ text: Binding<String>, _ keyboard: UIKeyboardType) -> some View {
+        LabeledContent(label) {
+            TextField(label, text: text).keyboardType(keyboard).multilineTextAlignment(.trailing)
+        }
     }
 }

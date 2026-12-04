@@ -11,8 +11,10 @@ struct ContentView: View {
                     .disabled(model.isRecording || model.isStarting)
                 Spacer()
                 // The rear's settings change only while not recording.
-                Button { model.showsSettings = true } label: { Image(systemName: "gearshape") }
-                    .disabled(model.isRecording || model.isStarting)
+                if model.camera == .rear {
+                    Button { model.showsSettings = true } label: { Image(systemName: "gearshape") }
+                        .disabled(model.isRecording || model.isStarting)
+                }
                 if let selection = model.selection {
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(selection.user).font(.caption.bold())
@@ -26,7 +28,7 @@ struct ContentView: View {
                     ForEach(model.availableCameras) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .disabled(model.isRecording)
+                .disabled(model.isRecording || model.isStarting)
                 .onChange(of: model.camera) { _, _ in model.startPreview() }
             } else if let only = model.availableCameras.first {
                 Text(only.label).font(.headline)
@@ -71,8 +73,10 @@ struct ContentView: View {
                 HStack {
                     if model.showsDepth, let frame = model.depthFrame { DepthLegend(frame: frame) }
                     Spacer()
+                    // The depth view would cover the mesh, which stays on throughout a rear recording.
                     Button(model.showsDepth ? "Color" : "Depth") { model.showsDepth.toggle() }
                         .font(.caption.bold()).buttonStyle(.borderedProminent).tint(.black.opacity(0.6))
+                        .disabled(model.camera == .rear && model.isRecording)
                 }
                 .padding(6)
             }
@@ -84,7 +88,7 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
                 .disabled(model.isRecording || model.isStarting)
             }
-            if let coverage = model.coverageSummary { Text(coverage).font(.headline) }
+            if model.camera == .rear, let coverage = model.coverageSummary { Text(coverage).font(.headline) }
             Text(model.formatSummary).font(.caption)
             Text(String(format: "depth valid %.0f%% · median %.2f m", model.stats.depthValidFraction * 100, model.stats.depthMedianMeters))
                 .font(.caption2.monospacedDigit())
@@ -149,10 +153,11 @@ struct ContentView: View {
             if phase == .background { model.stopRecording(because: "the app went to the background") }
         }
         .sheet(isPresented: $model.showsSettings) {
-            SettingsView(settings: $model.settings) {
-                model.settings.save()
+            SettingsView(settings: model.settings, onSave: { settings in
+                settings.save()
+                model.settings = settings
                 model.showsSettings = false
-            }
+            }, onCancel: { model.showsSettings = false })
         }
         .alert("Name this recording", isPresented: $model.asksNameBeforeStart) {
             TextField("Name", text: $model.nameDraft)

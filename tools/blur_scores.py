@@ -23,13 +23,16 @@ EXPOSURE_CAP_TOL_S = 1e-6
 
 
 def rotation_angle(a: np.ndarray, b: np.ndarray) -> float:
-    """The angle, in radians, of the rotation between two 3 x 3 rotation matrices: arccos((trace(a^T b) - 1) / 2), clipped to arccos's domain."""
+    """The angle, in radians, of the rotation between two 3 x 3 rotation matrices: atan2(|vee(R - R^T)| / 2, (trace(R) - 1) / 2) with R = a^T b, which stays accurate near 0 where arccos((trace(R) - 1) / 2) loses about 4e-4 rad to Float32 poses."""
     def _validate_inputs() -> None:
         assert a.shape == b.shape == (3, 3), (a.shape, b.shape)
 
     _validate_inputs()
 
-    return float(np.arccos(np.clip((np.trace(a.T @ b) - 1) / 2, -1.0, 1.0)))
+    r = a.T @ b
+    skew = r - r.T
+    vee = np.array([skew[2, 1], skew[0, 2], skew[1, 0]])
+    return float(np.arctan2(np.linalg.norm(vee) / 2, (np.trace(r) - 1) / 2))
 
 
 def median_depth(depth: np.ndarray) -> Optional[float]:

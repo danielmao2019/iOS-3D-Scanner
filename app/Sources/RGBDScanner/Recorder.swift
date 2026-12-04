@@ -101,6 +101,8 @@ final class Recorder: CaptureSink {
     private var stats = CaptureStats()
     private var depthDelivered = 0
 
+    // Owned by dataQueue: the rear source of the recording in progress, kept from Record to Stop whatever the control queue does meanwhile.
+    private var recordingRear: ARKitSource?
     // Owned by dataQueue: the rear recording's rejection run, the reason of its last rejected window while no frame has been saved since.
     private var rejecting: RejectionReason?
 
@@ -167,11 +169,14 @@ final class Recorder: CaptureSink {
                 guard let format = self.format else { throw RecorderError("camera not ready") }
                 guard self.active == nil else { throw RecorderError("already recording") }
                 let rear = self.camera == .rear
+                precondition(!rear || settings.problem == nil, "recording with invalid settings: \(settings.problem ?? "")")
                 let recording = try Recording(camera: self.camera, format: format, user: user, target: target, settings: rear ? settings : nil, torchMode: rear ? torchMode : nil, onSegment: onSegment)
                 self.active = recording
                 self.rejecting = nil
                 if rear {
-                    (self.running as? ARKitSource)?.beginRecording(settings: settings, torchMode: torchMode)
+                    guard let source = self.sources[.rear] as? ARKitSource else { preconditionFailure("a rear recording without the rear source") }
+                    self.recordingRear = source
+                    source.beginRecording(settings: settings, torchMode: torchMode)
                     self.orientation.deliverSamples { recording.appendMotion($0) }
                 }
                 (self.stats.colorFrames, self.stats.depthFrames, self.stats.droppedColor, self.stats.droppedDepth) = (0, 0, 0, 0)
@@ -188,7 +193,8 @@ final class Recorder: CaptureSink {
         dataQueue.async {
             guard let recording = self.active else { return }
             // The rear's last window is decided while the recording still takes frames.
-            let counts = self.camera == .rear ? (self.running as? ARKitSource)?.endRecording() : nil
+            let counts = self.recordingRear?.endRecording()
+            self.recordingRear = nil
             self.orientation.deliverSamples(to: nil)
             self.active = nil
             self.publishStats()

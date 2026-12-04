@@ -342,6 +342,7 @@ final class AppModel: ObservableObject {
         guard !isRecording && !isStarting else { return }
         recorder.stop()
         formatSummary = ""
+        coverageSummary = nil
         selection = nil
         serverRecordings = []
     }
@@ -364,7 +365,6 @@ final class AppModel: ObservableObject {
 
     func recordTapped() {
         if isRecording { return stopRecording(because: nil) }
-        coverageSummary = nil
         nameDraft = ""
         asksNameBeforeStart = true
     }
@@ -377,6 +377,8 @@ final class AppModel: ObservableObject {
         // Uploading, each segment goes up as soon as the recording closes it; by wired transfer, a computer can take it over the cable as soon as it is closed; kept on the phone, it stays.
         let cable = self.cable
         rejecting = nil
+        coverageSummary = nil
+        if camera == .rear { showsDepth = false }
         recorder.startRecording(user: selection.user, target: selection.target, settings: settings, torchMode: torchMode, onSegment: { segment in
             switch selection.target {
             case .upload(let destination): DispatchQueue.main.async { Uploader.shared.uploadSegment(segment, to: destination) }
