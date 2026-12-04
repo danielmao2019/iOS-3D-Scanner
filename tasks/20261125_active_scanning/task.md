@@ -44,8 +44,21 @@ $$
 - $\omega$: magnitude of the gyro rotation rate sample nearest the frame's timestamp (rad/s)
 - $v$: distance between this ARKit frame's camera position and the previous ARKit frame's, divided by the time between them (m/s)
 - $Z$: median of the frame's valid depth pixels (m)
-An offline tool computes the blur score per frame for existing recordings from their exposure, poses and depth.
 
-### 1.1. Task Scope
+### 1.1. Offline Tool
+
+An offline tool computes the blur score per frame for existing recordings from their exposure, poses and depth. Existing recordings have no gyro data, so for them both $\omega$ and $v$ come from consecutive saved poses:
+
+$$
+\omega = \frac{\theta}{\Delta t}, \qquad v = \frac{\lVert p_k - p_{k-1} \rVert}{\Delta t}
+$$
+
+- $\theta$: rotation angle between the poses of frames $k-1$ and $k$ (rad)
+- $p_k$: camera position of frame $k$ (m)
+- $\Delta t$: time between frames $k-1$ and $k$ (s)
+
+The tool also reports the frames whose exposure exceeds their recorded cap.
+
+### 1.2. Task Scope
 
 All of this applies to the rear (LiDAR) camera. The front camera is unchanged.
