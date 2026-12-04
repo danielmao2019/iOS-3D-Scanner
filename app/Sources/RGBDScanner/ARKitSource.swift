@@ -201,7 +201,7 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         return RearFrameStats(iso: frame.iso, blurScorePx: blur, rotationRateRadS: omega, speedMS: v, medianDepthM: z, exposureCapS: frame.exposureCapS, torchOn: frame.torchOn)
     }
 
-    // A frame's tracking, pose, ISO, the camera settings in force and its blur score: t * fx * (omega + v / Z), t its exposure duration, fx its color focal length, omega the magnitude of the motion sample nearest it, v its distance from the previous ARKit frame's position over the time between them, Z the median of its depth pixels with a reading.
+    // A frame's tracking, pose, ISO, the camera settings in force and its blur score: t * fx * (omega + v / Z), t its exposure duration, fx its color focal length, omega the magnitude of the motion sample nearest it, v its distance from the previous ARKit frame's position over the time between them, Z its scoring depth (scoringDepth) within the recording's depth range.
     private func measure(_ frame: ARFrame) -> ArkitWindowFrame {
         let camera = frame.camera
         let position = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
@@ -211,16 +211,19 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         }
         previousPosition = (position, frame.timestamp)
         let omega = motion(frame.timestamp).map { simd_length($0.rotationRate) }
-        let z = frame.sceneDepth.flatMap { Self.medianDepth($0.depthMap) }
+        // A frame outside a recording is only measured for its position, so the default range serves it.
+        let settings = recording ?? ScanSettings.defaults
+        let hasReading = frame.sceneDepth.map { Self.hasReading($0.depthMap) } ?? false
+        let z = hasReading ? frame.sceneDepth.map { Self.scoringDepth($0, near: settings.minDepthM, far: settings.maxDepthM) } : nil
         var blur: Double?
-        if let omega, let speed, let z, z > 0 {
+        if let omega, let speed, let z {
             blur = camera.exposureDuration * Double(camera.intrinsics[0][0]) * (omega + speed / z)
         }
         let isoValues = frame.exifData[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber]
         let normal: Bool
         if case .normal = camera.trackingState { normal = true } else { normal = false }
         return ArkitWindowFrame(timestamp: frame.timestamp, pose: Pose(trackingState: Self.describe(camera.trackingState), worldFromCamera: camera.transform),
-                                normalTracking: normal, hasDepth: z != nil, blurScorePx: blur, rotationRateRadS: omega, speedMS: speed,
+                                normalTracking: normal, hasDepth: hasReading, blurScorePx: blur, rotationRateRadS: omega, speedMS: speed,
                                 medianDepthM: z, iso: isoValues?.first?.doubleValue, exposureCapS: exposure.activeCapS, torchOn: exposure.torchOn)
     }
 
@@ -238,20 +241,43 @@ final class ARKitSource: NSObject, CaptureSource, ARSessionDelegate {
         return arkitDepthIntrinsics(frame.camera.intrinsics, scaleX: Float(CVPixelBufferGetWidth(map)) / Float(resolution.width), scaleY: Float(CVPixelBufferGetHeight(map)) / Float(resolution.height))
     }
 
-    // The median of a Float32 metres map's pixels with a reading (finite and > 0); nil when none has one.
-    private static func medianDepth(_ map: CVPixelBuffer) -> Double? {
+    // Whether a Float32 metres map has a pixel with a reading (finite and > 0).
+    private static func hasReading(_ map: CVPixelBuffer) -> Bool {
         CVPixelBufferLockBaseAddress(map, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
         let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map), bytesPerRow = CVPixelBufferGetBytesPerRow(map)
-        guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
-        var valid: [Float] = []
-        valid.reserveCapacity(width * height)
+        guard let base = CVPixelBufferGetBaseAddress(map) else { return false }
         for y in 0..<height {
             let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float32.self)
-            for x in 0..<width where row[x].isFinite && row[x] > 0 { valid.append(row[x]) }
+            for x in 0..<width where row[x].isFinite && row[x] > 0 { return true }
         }
-        guard !valid.isEmpty else { return nil }
-        return Double(quickselect(&valid, valid.count / 2))
+        return false
+    }
+
+    // Z of the blur score: the median of the depth readings ARKit is highly confident of, held within the depth range near to far; far when none is, as the LiDAR loses confidence on far and sunlit surfaces, whose readings can sit near zero (4 cm while the phone looked at pavement 1.5 m away) and would make every frame score as blurred.
+    private static func scoringDepth(_ depth: ARDepthData, near: Double, far: Double) -> Double {
+        guard let confidence = depth.confidenceMap else { return far }
+        let map = depth.depthMap
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        CVPixelBufferLockBaseAddress(confidence, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(map, .readOnly)
+            CVPixelBufferUnlockBaseAddress(confidence, .readOnly)
+        }
+        let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map)
+        precondition(CVPixelBufferGetWidth(confidence) == width && CVPixelBufferGetHeight(confidence) == height, "confidence map differs in size from the depth map")
+        guard let base = CVPixelBufferGetBaseAddress(map), let levels = CVPixelBufferGetBaseAddress(confidence) else { return far }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(map), levelsPerRow = CVPixelBufferGetBytesPerRow(confidence)
+        let high = UInt8(ARConfidenceLevel.high.rawValue)
+        var confident: [Float] = []
+        confident.reserveCapacity(width * height)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float32.self)
+            let rowLevels = levels.advanced(by: y * levelsPerRow).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<width where rowLevels[x] == high && row[x].isFinite && row[x] > 0 { confident.append(row[x]) }
+        }
+        guard !confident.isEmpty else { return far }
+        return min(max(Double(quickselect(&confident, confident.count / 2)), near), far)
     }
 
     // The k-th smallest value, rearranging the array in place.

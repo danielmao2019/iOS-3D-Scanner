@@ -1,6 +1,6 @@
 """Computes the blur score of every saved color frame of a rear RGBD Scanner recording (.tar, any format the reader reads), from its exposure, its camera poses and its depth, and reports the frames exposed longer than the exposure cap recorded with them (format 1.7.0 on).
 
-The blur score of saved frame k is t * fx * (omega + v / Z) px: t its exposure_duration_s, fx its color fx, Z the median of its same-instant depth map's valid pixels (finite and > 0, in metres), omega = theta / dt the rotation angle between the poses of saved frames k - 1 and k over the time between them, and v = |p_k - p_(k-1)| / dt the distance between their camera positions over that time. Recordings before 1.7.0 have no gyro samples, so both omega and v come from consecutive saved poses here, for every recording alike; saved frames are not evenly spaced from 1.7.0 on, so dt is always the frames' own timestamps' difference. The first saved frame, and a frame without a same-instant depth map with a valid pixel or without intrinsics, has no blur score.
+The blur score of saved frame k is t * fx * (omega + v / Z) px: t its exposure_duration_s, fx its color fx, Z its same-instant depth map's distance as the app measures it from 1.7.0 on (`blur_depth`): the median of its readings (finite and > 0, in metres) whose confidence is high (level 2), held within the region map's depth range [min_depth_m, max_depth_m] (the recording's settings from 1.7.0, else 1.7.0's defaults 0.3 and 4.0 m), and the range's far end when no reading is high-confidence, since in sunlight the LiDAR returns near-zero low-confidence depth that would make every frame look hopelessly blurred; a recording without confidence maps (front) takes the median of all its readings. omega = theta / dt the rotation angle between the poses of saved frames k - 1 and k over the time between them, and v = |p_k - p_(k-1)| / dt the distance between their camera positions over that time. Recordings before 1.7.0 have no gyro samples, so both omega and v come from consecutive saved poses here, for every recording alike; saved frames are not evenly spaced from 1.7.0 on, so dt is always the frames' own timestamps' difference. The first saved frame, and a frame without a same-instant depth map (or, without confidence maps, one without a reading) or without intrinsics, has no blur score.
 
 Usage: python tools/blur_scores.py <recording.tar> [--out scores.csv]; the per-frame CSV goes to --out or stdout, the summary and the frames over their cap to stderr.
 """
@@ -9,7 +9,7 @@ import argparse
 import csv
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, TextIO
+from typing import Dict, List, Optional, TextIO, Tuple
 
 import numpy as np
 
@@ -18,6 +18,10 @@ from rgbd_recording import Recording, valid
 COLUMNS = ["index", "timestamp", "exposure_duration_s", "fx", "omega_rad_s", "v_m_per_s", "median_depth_m", "blur_score_px"]
 # The task's blur limit, for recordings that record none.
 DEFAULT_BLUR_LIMIT_PX = 3.0
+# The region map's depth range, in metres, for recordings that record none: 1.7.0's defaults.
+DEFAULT_DEPTH_RANGE_M = (0.3, 4.0)
+# ARKit's ARConfidenceLevel.high.
+HIGH_CONFIDENCE = 2
 # An exposure exceeds its cap only when it is longer by more than this.
 EXPOSURE_CAP_TOL_S = 1e-6
 
@@ -35,10 +39,19 @@ def rotation_angle(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.arctan2(np.linalg.norm(vee) / 2, (np.trace(r) - 1) / 2))
 
 
-def median_depth(depth: np.ndarray) -> Optional[float]:
-    """The median of a depth map's valid pixels, in metres, or None when it has none."""
-    values = depth[valid(depth)].astype(np.float64)
-    return float(np.median(values)) if values.size else None
+def blur_depth(depth: np.ndarray, confidence: Optional[np.ndarray], depth_range: Tuple[float, float]) -> Optional[float]:
+    """Z of the blur score, in metres: with a confidence map, the median of the readings with high confidence held within depth_range, or the range's far end when none is high; without one, the median of the readings, or None when there is none."""
+    def _validate_inputs() -> None:
+        assert confidence is None or confidence.shape == depth.shape, (None if confidence is None else confidence.shape, depth.shape)
+        assert 0 < depth_range[0] < depth_range[1], depth_range
+
+    _validate_inputs()
+
+    if confidence is None:
+        values = depth[valid(depth)].astype(np.float64)
+        return float(np.median(values)) if values.size else None
+    values = depth[valid(depth) & (confidence == HIGH_CONFIDENCE)].astype(np.float64)
+    return float(np.clip(np.median(values), *depth_range)) if values.size else float(depth_range[1])
 
 
 def blur_scores(rec: Recording) -> List[Dict[str, Optional[float]]]:
@@ -49,6 +62,7 @@ def blur_scores(rec: Recording) -> List[Dict[str, Optional[float]]]:
     _validate_inputs()
 
     depth_of = {int(c["index"]): int(d["index"]) for c, d in rec.pairs() if c["index"] != "-1"}
+    depth_range = (rec.settings["min_depth_m"], rec.settings["max_depth_m"]) if rec.settings else DEFAULT_DEPTH_RANGE_M
     scores = []
     previous = None
     for row in rec.colors:
@@ -56,7 +70,7 @@ def blur_scores(rec: Recording) -> List[Dict[str, Optional[float]]]:
         pose = rec.world_from_camera(row)
         t = float(row["exposure_duration_s"])
         fx = float(row["fx"]) if row["fx"] else None
-        z = median_depth(rec.depth[depth_of[index]]) if index in depth_of else None
+        z = blur_depth(rec.depth[depth_of[index]], None if rec.confidence is None else rec.confidence[depth_of[index]], depth_range) if index in depth_of else None
         omega = v = None
         if previous is not None:
             dt = timestamp - previous[0]

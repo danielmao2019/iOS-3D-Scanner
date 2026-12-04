@@ -71,7 +71,7 @@ struct RearFrameStats {
     let rotationRateRadS: Double
     // v: the camera's distance from the previous ARKit frame's position over the time between them, m/s.
     let speedMS: Double
-    // Z: the median of the frame's depth pixels with a reading, m.
+    // Z: the median of the frame's high-confidence depth readings, held within the region map's depth range, or the range's far end when no reading is high-confidence, m.
     let medianDepthM: Double
     // The exposure cap in force, s.
     let exposureCapS: Double

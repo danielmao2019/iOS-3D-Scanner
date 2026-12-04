@@ -1,4 +1,4 @@
-"""Tests the tools on tiny synthetic front and rear recordings laid out exactly as their format says, format 1.4.8 and 1.4.7 tars and 1.5.0.2 and 1.5.0.3 tars encoded as the app encodes them: the reader's rows, its frames memory-mapped in place inside the tar, the rear poses and the YCbCr to BGR conversion against values worked out by hand, a 1.4.8 recording's intrinsics, distortions, depth-to-color transforms, recorded checksums and Float16 depth, that it still reads a "1.4.0" tar, whose color.csv lacks the three columns 1.4.3 added, and that it rejects a tar that is not laid out as its format says; decode_recording's output files; that inspect_recording runs on both formats with every check passing but the two edge alignments, which need real images, and fails a 1.4.8 recording whose checksum or distortion runs are wrong; inspect_recording's spatial alignment on a larger synthetic rear tar whose color and depth show the same rectangles, through the recorded intrinsics, through deliberately wrong ones, and with its depth's near rectangles fattened; a 1.5.0.2 recording's frames decoded to exactly the frames the app encoded, inspect_recording's lossless check passing on it and failing on a wrong raw SHA-256, and the reader rejecting compressed sizes that do not sum to their member; a 1.5.0.3 recording, its frame members' SHA-256s not recorded, read and inspected as 1.5.0.2; and server/receive.py storing a recording uploaded in segments under the phone's key into the data root each request names, as one tar named by its manifest's scan_id, its segments joined, and refusing a missing or bad data root, and answering whether a recording is stored and which recordings the data root holds; a 1.7.0 front recording read as 1.6.0's, and a 1.7.0 rear one's active scanning (each saved frame's blur score, ISO, motion, median depth, exposure cap and torch, the rejected windows with their poses, the motion samples, the settings and the counts) read, inspected and refused when laid out otherwise, inspect_recording failing a saved frame above the blur limit and counts that disagree; and blur_scores' omega, v, Z and blur score against the poses' rotation worked out with cv2.Rodrigues, a frame without same-instant depth left without a score, and the frames exposed longer than their recorded cap.
+"""Tests the tools on tiny synthetic front and rear recordings laid out exactly as their format says, format 1.4.8 and 1.4.7 tars and 1.5.0.2 and 1.5.0.3 tars encoded as the app encodes them: the reader's rows, its frames memory-mapped in place inside the tar, the rear poses and the YCbCr to BGR conversion against values worked out by hand, a 1.4.8 recording's intrinsics, distortions, depth-to-color transforms, recorded checksums and Float16 depth, that it still reads a "1.4.0" tar, whose color.csv lacks the three columns 1.4.3 added, and that it rejects a tar that is not laid out as its format says; decode_recording's output files; that inspect_recording runs on both formats with every check passing but the two edge alignments, which need real images, and fails a 1.4.8 recording whose checksum or distortion runs are wrong; inspect_recording's spatial alignment on a larger synthetic rear tar whose color and depth show the same rectangles, through the recorded intrinsics, through deliberately wrong ones, and with its depth's near rectangles fattened; a 1.5.0.2 recording's frames decoded to exactly the frames the app encoded, inspect_recording's lossless check passing on it and failing on a wrong raw SHA-256, and the reader rejecting compressed sizes that do not sum to their member; a 1.5.0.3 recording, its frame members' SHA-256s not recorded, read and inspected as 1.5.0.2; and server/receive.py storing a recording uploaded in segments under the phone's key into the data root each request names, as one tar named by its manifest's scan_id, its segments joined, and refusing a missing or bad data root, and answering whether a recording is stored and which recordings the data root holds; a 1.7.0 front recording read as 1.6.0's, and a 1.7.0 rear one's active scanning (each saved frame's blur score, ISO, motion, median depth, exposure cap and torch, the rejected windows with their poses, the motion samples, the settings and the counts) read, inspected and refused when laid out otherwise, inspect_recording failing a saved frame above the blur limit and counts that disagree; and blur_scores' omega, v, Z (the median of the high-confidence readings, held within the depth range, the far end when none is high) and blur score against the poses' rotation worked out with cv2.Rodrigues, a frame without same-instant depth left without a score, and the frames exposed longer than their recorded cap.
 
 Usage, from the repository's root: python -m pytest tools/test_rgbd_recording.py
 """
@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from decode_recording import decode
-from blur_scores import blur_scores, over_cap
+from blur_scores import blur_depth, blur_scores, over_cap
 from inspect_recording import inspect, spatial_alignment
 from rgbd_recording import ACTIVE_SCANNING_KEYS, COLOR_KEYS, DEPTH_HEADERS, DEPTH_KEYS, INTRINSICS, YCBCR_MATRICES, Recording, app_version, color_header
 from server.receive import make_handler
@@ -883,12 +883,27 @@ def test_blur_scores(tmp_path: Path, version: str) -> None:
         if n not in depth_of:
             assert scores[n]["median_depth_m"] is None and scores[n]["blur_score_px"] is None
             continue
-        m = maps[depth_of[n]]
-        z = float(np.median(m[np.isfinite(m) & (m > 0)].astype(np.float64)))
+        # Rear depth comes with confidence: Z is the median of the high-confidence readings, all within the 0.3 to 4.0 m range here.
+        m, c = maps[depth_of[n]], confidence_maps()[depth_of[n]]
+        z = float(np.median(m[np.isfinite(m) & (m > 0) & (c == 2)].astype(np.float64)))
         fx = float(color_intrinsics(instants[n])[0])
         assert np.isclose(scores[n]["median_depth_m"], z) and np.isclose(scores[n]["blur_score_px"], 1 / 120 * fx * (omega + v / z), rtol=1e-5), (n, scores[n])
     # Only 1.7.0 records the caps: frame 2's 1/250 s is shorter than its 1/120 s exposure.
     assert [f["index"] for f in over_cap(rec)] == ([2] if version == "1.7.0" else [])
+
+
+def test_blur_depth() -> None:
+    depth = np.array([[0.04, 0.05, 1.5], [2.0, np.nan, 0.0]], np.float32)
+    # Only the high-confidence readings count: 1.5 and 2.0, NaN and 0 being no reading.
+    assert np.isclose(blur_depth(depth, np.array([[0, 1, 2], [2, 2, 2]], np.uint8), (0.3, 4.0)), 1.75)
+    # Held within the range at both ends.
+    assert blur_depth(depth, np.array([[2, 2, 0], [0, 0, 0]], np.uint8), (0.3, 4.0)) == 0.3
+    assert blur_depth(depth * 10, np.array([[0, 0, 2], [2, 0, 0]], np.uint8), (0.3, 4.0)) == 4.0
+    # No high-confidence reading: the far end, as in sunlight.
+    assert blur_depth(depth, np.zeros((2, 3), np.uint8), (0.3, 4.0)) == 4.0
+    # Without confidence: the median of every reading, None when there is none.
+    assert np.isclose(blur_depth(depth, None, (0.3, 4.0)), 0.775)
+    assert blur_depth(np.full((2, 3), np.nan, np.float32), None, (0.3, 4.0)) is None
 
 
 def test_blur_scores_refuses_front(tmp_path: Path) -> None:

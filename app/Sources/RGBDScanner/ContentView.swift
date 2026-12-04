@@ -13,6 +13,7 @@ struct ContentView: View {
                 // The rear's settings change only while not recording.
                 if model.camera == .rear {
                     Button { model.showsSettings = true } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("Settings")
                         .disabled(model.isRecording || model.isStarting)
                 }
                 if let selection = model.selection {
