@@ -13,5 +13,8 @@ i need the following features:
    3. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
    4. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
    5. At Stop: show the percent of observed voxels that are good.
-6. there should be a detection of motion blur and reject those frames that are too much blurry.
-7. there should be some form of 
+6. Recorded data (additions)
+   1. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
+   2. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
+7. there should be a detection of motion blur and reject those frames that are too much blurry.
+8. there should be some form of 
