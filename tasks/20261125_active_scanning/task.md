@@ -22,10 +22,11 @@ i need the following features:
    2. A frame dropped as writer_busy counts as rejected: it gives the same signal and does not count toward any voxel, so load from the mesh cannot leave a silent hole.
    3. Coverage is stored in a world voxel grid with 10 cm voxels.
    4. A frame observes a voxel through depth pixels with high confidence at 0.3–4.0 m.
-   5. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by fewer than 3 saved frames.
-   6. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
-   7. every voxel seen only in rejected frames shows red.
-   8. At Stop: show the percent of observed voxels that are good.
+   5. Voxel states: good = observed by ≥ 3 saved frames; failed = observed by at least one frame, saved or rejected, but by fewer than 3 saved frames.
+   6. Frames rejected for tracking do not mark voxels.
+   7. Display: ARKit mesh over the live preview, green where good, red where failed. Red turns green once the count reaches 3.
+   8. every voxel seen only in rejected frames shows red.
+   9. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
    1. the values of the camera settings used are saved in the scan metadata.
    2. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
