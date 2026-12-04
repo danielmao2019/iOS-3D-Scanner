@@ -11,7 +11,8 @@ i need the following features:
    5. Auto triggers only while recording.
    6. A change of exposure cap takes effect within 1 s of its trigger.
    7. Every number in these specs is adjustable in a settings screen without rebuilding.
-   8. A "Restore defaults" button resets all of them to the values in these specs.
+   8. changeable only when not recording.
+   9. A "Restore defaults" button resets all of them to the values in these specs.
 2. frame selection:
    1. Saved frame rate stays 15 fps. ARKit keeps running at 60 fps. Resolution, depth and lossless storage are unchanged.
    2. Frame selection: of the 4 ARKit frames in each 1/15 s window, save the one with the lowest blur score among those with normal tracking and a depth map, with its own depth, confidence and pose.
@@ -30,7 +31,7 @@ i need the following features:
    9. every voxel seen only in rejected frames shows red.
    10. At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
-   1. the values of the camera settings used are saved in the scan metadata.
+   1. all settings the values of the camera settings used are saved in the scan metadata.
    2. Per saved frame: ISO, blur score, rotation rate, speed, active exposure cap.
    3. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
     blur score:
