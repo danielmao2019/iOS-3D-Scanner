@@ -29,4 +29,5 @@ $$
 - $\omega$: rotation rate of the phone during the exposure (rad/s)
 - $v$: speed of the camera (m/s)
 - $Z$: median valid depth of the frame (m)
-1. there should be some form of 
+
+An offline tool computes the blur score per frame for existing recordings from their exposure, poses and depth.
