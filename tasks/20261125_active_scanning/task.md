@@ -30,7 +30,7 @@ i need the following features:
    7. Display: ARKit mesh over the live preview, green where good, red where failed, grey where no voxel is marked. Red turns green once the count reaches 3.
    8.  At Stop: show the percent of observed voxels that are good.
 4. Recorded data (additions)
-   1. all settings the values of the camera settings used are saved in the scan metadata.
+   1. The values of all settings used are saved in the scan metadata.
    2. Per saved frame: ISO, blur score, rotation rate $\omega$, speed $v$, median depth $Z$, active exposure cap, torch state.
    3. Per scan: IMU stream at 100 Hz (rotation rate, acceleration, timestamps), saved and rejected frame counts by reason, good and failed voxel counts.
     blur score:
@@ -59,4 +59,5 @@ The tool also reports the frames whose exposure exceeds their recorded cap.
 
 ### 1.2. Task Scope
 
-All of this applies to the rear (LiDAR) camera. The front camera is unchanged.
+1. All of this applies to the rear (LiDAR) camera. The front camera is unchanged.
+2. For recordings that record an exposure cap, the tool also reports the frames whose exposure exceeds it.
